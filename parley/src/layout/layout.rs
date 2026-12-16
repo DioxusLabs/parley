@@ -132,6 +132,21 @@ impl<B: Brush> Layout<B> {
         self.data.calculate_content_widths()
     }
 
+    /// Calculates the min-content and max-content widths of the layout, using
+    /// `inline_box_widths` for the corresponding widths of each measured inline box.
+    ///
+    /// The widths are recalculated on each call. This does not change the boxes'
+    /// stored widths or affect subsequent line breaking.
+    ///
+    /// Like [`Self::calculate_content_widths`], this method may not return the
+    /// correct results for mixed-direction text.
+    pub fn calculate_content_widths_with(
+        &self,
+        inline_box_widths: impl FnMut(&InlineBox) -> ContentWidths,
+    ) -> ContentWidths {
+        self.data.calculate_content_widths_with(inline_box_widths)
+    }
+
     /// Returns the height of the layout.
     pub fn height(&self) -> f32 {
         self.data.height

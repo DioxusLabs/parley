@@ -7,8 +7,8 @@
 
 use crate::{ColorBrush, FONT_FAMILY_LIST, Sample, get_samples, with_contexts};
 use parley::{
-    Alignment, AlignmentOptions, FontFamily, FontStyle, FontWeight, Layout, PositionedLayoutItem,
-    StyleProperty,
+    Alignment, AlignmentOptions, FontFamily, FontStyle, FontWeight, InlineBox, Layout,
+    PositionedLayoutItem, StyleProperty, VerticalAlign,
 };
 use std::hint::black_box;
 use std::ops::Range;
@@ -423,6 +423,31 @@ pub fn content_widths() -> Vec<Benchmark> {
                     i = (i + 1) % layouts.len();
                     black_box(layouts[i].calculate_content_widths())
                 })
+            },
+        ));
+    }
+
+    for repetitions in [4, 128] {
+        benchmarks.push(benchmark_fn(
+            format!("Content Widths - {repetitions} inline boxes"),
+            move |b| {
+                let text = "A line of text with an inline box: \u{FFFC}.\n".repeat(repetitions);
+                let layout: Layout<ColorBrush> = with_contexts(|font_cx, layout_cx| {
+                    let mut builder = layout_cx.ranged_builder(font_cx, &text, 1.0, true);
+                    builder.push_default(FontFamily::from(FONT_FAMILY_LIST));
+                    for (id, (index, _)) in text.match_indices('\u{FFFC}').enumerate() {
+                        builder.push_inline_box(InlineBox {
+                            id: id as u64,
+                            index,
+                            width: 35.0,
+                            height: 15.0,
+                            baseline: None,
+                            vertical_align: VerticalAlign::BASELINE,
+                        });
+                    }
+                    builder.build(&text)
+                });
+                b.iter(move || black_box(layout.calculate_content_widths()))
             },
         ));
     }
