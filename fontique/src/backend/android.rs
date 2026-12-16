@@ -9,30 +9,32 @@ use alloc::{
     vec,
     vec::Vec,
 };
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use hashbrown::HashMap;
+use read_fonts::types::Tag;
 use roxmltree::{Document, Node};
 
+use crate::{FontInfoOverride, FontStyle, FontWeight, SourceKind};
+
 use super::{
-    FallbackKey, FamilyId, FamilyInfo, FamilyNameMap, GenericFamily, GenericFamilyMap, Language,
-    Script, scan,
+    FallbackKey, FamilyId, FamilyInfo, FamilyNameMap, FontInfo, GenericFamily, GenericFamilyMap,
+    Language, Script, scan,
 };
 
-// TODO: Use actual generic families here, where available, when fonts.xml is properly parsed.
-//       system-ui should map to `variant="compact"` in some scripts during fallback resolution.
+// TODO: system-ui should map to `variant="compact"` in some scripts during fallback resolution.
 const DEFAULT_GENERIC_FAMILIES: &[(GenericFamily, &[&str])] = &[
     (
         GenericFamily::SansSerif,
-        &["Roboto Flex", "Roboto", "Noto Sans"],
+        &["sans-serif", "Roboto Flex", "Roboto", "Noto Sans"],
     ),
-    (GenericFamily::Serif, &["Noto Serif"]),
-    (GenericFamily::Monospace, &["monospace"]),
-    (GenericFamily::Cursive, &["Dancing Script"]),
+    (GenericFamily::Serif, &["serif", "Noto Serif"]),
+    (GenericFamily::Monospace, &["monospace", "Droid Sans Mono"]),
+    (GenericFamily::Cursive, &["cursive", "Dancing Script"]),
     (GenericFamily::Fantasy, &["Noto Serif"]),
     (
         GenericFamily::SystemUi,
-        &["Roboto Flex", "Roboto", "Noto Sans"],
+        &["sans-serif", "Roboto Flex", "Roboto", "Noto Sans"],
     ),
     (GenericFamily::Emoji, &["Noto Color Emoji"]),
     (GenericFamily::Math, &["Noto Sans Math", "Noto Sans"]),
@@ -49,30 +51,30 @@ pub(crate) struct SystemFonts {
 impl SystemFonts {
     pub(crate) fn new() -> Self {
         let android_root: String = std::env::var("ANDROID_ROOT").unwrap_or("/system".to_string());
+        let android_root = Path::new(&android_root);
+        let fonts_dir = android_root.join("fonts");
+        let scanned = scan::ScannedCollection::from_paths([&fonts_dir], 8);
+        let config = std::fs::read_to_string(android_root.join("etc/fonts.xml")).ok();
+        Self::from_config(scanned, &fonts_dir, config.as_deref())
+    }
 
+    fn from_config(
+        scanned: scan::ScannedCollection,
+        fonts_dir: &Path,
+        config: Option<&str>,
+    ) -> Self {
         let scan::ScannedCollection {
             family_names: mut name_map,
-            families: family_map,
+            families: mut family_map,
             postscript_names,
             ..
-        } = scan::ScannedCollection::from_paths(Path::new(&android_root).join("fonts").to_str(), 8);
-        let mut generic_families = GenericFamilyMap::default();
-        for (family, names) in DEFAULT_GENERIC_FAMILIES {
-            generic_families.set(
-                *family,
-                names
-                    .iter()
-                    .filter_map(|name| name_map.get(name))
-                    .map(|name| name.id()),
-            );
-        }
+        } = scanned;
 
         let mut locale_fallback = vec![];
         let mut script_fallback = vec![];
 
-        // Try to get generic info from fonts.xml
-        if let Ok(s) = std::fs::read_to_string(Path::new(&android_root).join("etc/fonts.xml"))
-            && let Ok(doc) = Document::parse(s.clone().as_str())
+        if let Some(config) = config
+            && let Ok(doc) = Document::parse(config)
         {
             let root = doc.root_element();
             if root.tag_name().name() == "familyset"
@@ -80,6 +82,17 @@ impl SystemFonts {
                     .attribute("version")
                     .is_some_and(|v| usize::from_str(v).is_ok_and(|x| x >= 21))
             {
+                let fonts_by_file: HashMap<_, _> = family_map
+                    .values()
+                    .flat_map(|family| family.fonts())
+                    .filter_map(|font| match font.source().kind() {
+                        SourceKind::Path(path) => {
+                            Some(((path.to_path_buf(), font.index()), font.clone()))
+                        }
+                        SourceKind::Memory(_) => None,
+                    })
+                    .collect();
+
                 for child in root.children() {
                     match child.tag_name().name() {
                         "alias" => {
@@ -97,14 +110,16 @@ impl SystemFonts {
                         }
                         "family" => {
                             if let Some(name) = child.attribute("name") {
-                                let f = name_map.get_or_insert(name);
-                                let _id = f.id();
-                                for _child in child.children() {
-                                    // TODO: map using postScriptName when available other­
-                                    //       wise use the file name, and perhaps if necess­
-                                    //       ary (e.g. if it's a collection), do something
-                                    //       smarter, or something dumb that meets expecta­
-                                    //       tions on Android.
+                                let fonts: Vec<_> = child
+                                    .children()
+                                    .filter(|node| node.has_tag_name("font"))
+                                    .filter_map(|node| {
+                                        configured_font(node, fonts_dir, &fonts_by_file)
+                                    })
+                                    .collect();
+                                if !fonts.is_empty() {
+                                    let name = name_map.get_or_insert(name);
+                                    family_map.insert(name.id(), FamilyInfo::new(name, fonts));
                                 }
                             } else if let Some(langs) = child
                                 .attribute("lang")
@@ -178,6 +193,18 @@ impl SystemFonts {
             }
         }
 
+        let mut generic_families = GenericFamilyMap::default();
+        for (family, names) in DEFAULT_GENERIC_FAMILIES {
+            generic_families.set(
+                *family,
+                names
+                    .iter()
+                    .filter_map(|name| name_map.get(name))
+                    .map(|name| name.id())
+                    .filter(|id| family_map.contains_key(id)),
+            );
+        }
+
         Self {
             name_map: Arc::new(name_map),
             generic_families: Arc::new(generic_families),
@@ -214,5 +241,183 @@ impl SystemFonts {
                     .first()
                     .copied()
             })
+    }
+}
+
+fn configured_font(
+    node: Node<'_, '_>,
+    fonts_dir: &Path,
+    fonts_by_file: &HashMap<(PathBuf, u32), FontInfo>,
+) -> Option<FontInfo> {
+    let filename = node.text()?.trim();
+    if filename.is_empty() {
+        return None;
+    }
+    let index = node.attribute("index").unwrap_or("0").parse().ok()?;
+    let mut font = fonts_by_file
+        .get(&(fonts_dir.join(filename), index))?
+        .clone();
+    let weight = node
+        .attribute("weight")
+        .and_then(parse_finite)
+        .map(FontWeight::new);
+    let style = match node.attribute("style") {
+        Some("normal") => Some(FontStyle::Normal),
+        Some("italic") => Some(FontStyle::Italic),
+        _ => None,
+    };
+    let axes: Vec<_> = node
+        .children()
+        .filter(|node| node.has_tag_name("axis"))
+        .filter_map(|axis| {
+            let tag: &[u8; 4] = axis.attribute("tag")?.as_bytes().try_into().ok()?;
+            if !tag.is_ascii() {
+                return None;
+            }
+            Some((Tag::new(tag), parse_finite(axis.attribute("stylevalue")?)?))
+        })
+        .collect();
+    font.apply_override(&FontInfoOverride {
+        weight,
+        style,
+        axes: Some(&axes),
+        ..Default::default()
+    });
+    Some(font)
+}
+
+fn parse_finite(value: &str) -> Option<f32> {
+    value.parse::<f32>().ok().filter(|value| value.is_finite())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use read_fonts::FontRef;
+
+    fn scanned_fonts() -> scan::ScannedCollection {
+        let mut scanned = scan::ScannedCollection::default();
+        let source = scanned
+            .data_paths
+            .get_or_insert(Path::new("/system/fonts/Example.ttc"));
+        let regular = FontRef::new(include_bytes!(
+            "../../../parley_dev/assets/fonts/roboto_fonts/Roboto-Regular.ttf"
+        ))
+        .unwrap();
+        let variable = FontRef::new(include_bytes!(
+            "../../../parley_dev/assets/fonts/roboto_fonts/RobotoFlex-VariableFont.ttf"
+        ))
+        .unwrap();
+        let name = scanned.family_names.get_or_insert("Droid Sans Mono");
+        scanned.families.insert(
+            name.id(),
+            FamilyInfo::new(
+                name,
+                [
+                    FontInfo::from_font_ref(&regular, source.clone(), 0).unwrap(),
+                    FontInfo::from_font_ref(&variable, source, 1).unwrap(),
+                ],
+            ),
+        );
+        scanned
+    }
+
+    #[test]
+    fn configured_family_uses_face_indices_and_overrides() {
+        let config = r#"
+            <familyset>
+                <alias name="monaco" to="monospace"/>
+                <alias name="serif" to="monospace"/>
+                <family name="monospace">
+                    <font weight="350" style="normal"> Example.ttc </font>
+                    <font weight="650" style="italic" index="1">Example.ttc
+                        <axis tag="wght" stylevalue="650"/>
+                        <axis tag="wdth" stylevalue="NaN"/>
+                        <axis tag="ops" stylevalue="32"/>
+                    </font>
+                </family>
+            </familyset>
+        "#;
+        let system =
+            SystemFonts::from_config(scanned_fonts(), Path::new("/system/fonts"), Some(config));
+        let id = system.name_map.get("monospace").unwrap().id();
+        assert_eq!(system.name_map.get("monaco").unwrap().id(), id);
+        let family = system.family(id).unwrap();
+        let [regular, variable] = family.fonts() else {
+            panic!("expected two configured faces");
+        };
+        assert_eq!(regular.index(), 0);
+        assert_eq!(regular.style(), FontStyle::Normal);
+        assert_eq!(regular.weight(), FontWeight::new(350.0));
+        assert_eq!(variable.index(), 1);
+        assert_eq!(variable.style(), FontStyle::Italic);
+        assert_eq!(variable.weight(), FontWeight::new(650.0));
+
+        let fallback = system.name_map.get("Droid Sans Mono").unwrap().id();
+        let fallback_family = system.family(fallback).unwrap();
+        let axis_default = |font: &FontInfo, tag| {
+            font.axes()
+                .iter()
+                .find(|axis| axis.tag == tag)
+                .unwrap()
+                .default
+        };
+        assert_eq!(axis_default(variable, Tag::new(b"wght")), 650.0);
+        assert_ne!(
+            axis_default(&fallback_family.fonts()[1], Tag::new(b"wght")),
+            650.0
+        );
+        let width = Tag::new(b"wdth");
+        assert_eq!(
+            axis_default(variable, width),
+            axis_default(&fallback_family.fonts()[1], width)
+        );
+        assert_eq!(
+            system.generic_families.get(GenericFamily::Monospace),
+            &[id, fallback]
+        );
+        assert_eq!(system.generic_families.get(GenericFamily::Serif), &[id]);
+    }
+
+    #[test]
+    fn empty_and_unresolvable_families_do_not_displace_fallbacks() {
+        let config = r#"
+            <familyset>
+                <alias name="monospace" to="missing"/>
+                <family name="missing">
+                    <font>NotScanned.ttf</font>
+                    <font index="invalid">Example.ttc</font>
+                    <font index="2">Example.ttc</font>
+                    <font> </font>
+                    <ignored>Example.ttc</ignored>
+                </family>
+                <family name="empty"/>
+                <family name="Droid Sans Mono"><font>NotScanned.ttf</font></family>
+            </familyset>
+        "#;
+        let system =
+            SystemFonts::from_config(scanned_fonts(), Path::new("/system/fonts"), Some(config));
+        let alias = system.name_map.get("monospace").unwrap().id();
+        assert!(system.family(alias).is_none());
+        assert!(system.name_map.get("empty").is_none());
+        let fallback = system.name_map.get("Droid Sans Mono").unwrap().id();
+        assert_eq!(system.family(fallback).unwrap().fonts().len(), 2);
+        assert_eq!(
+            system.generic_families.get(GenericFamily::Monospace),
+            &[fallback]
+        );
+    }
+
+    #[test]
+    fn missing_or_invalid_xml_keeps_scanned_fallbacks() {
+        for config in [None, Some("<familyset>")] {
+            let system =
+                SystemFonts::from_config(scanned_fonts(), Path::new("/system/fonts"), config);
+            let fallback = system.name_map.get("Droid Sans Mono").unwrap().id();
+            assert_eq!(
+                system.generic_families.get(GenericFamily::Monospace),
+                &[fallback]
+            );
+        }
     }
 }
