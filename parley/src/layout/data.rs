@@ -1,21 +1,21 @@
 // Copyright 2021 the Parley Authors
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
-use crate::FloatedBox;
-use crate::inline_box::LayoutInlineBox;
+use crate::inline_box::{LayoutInlineBox, inline_object_box_index};
 use crate::layout::spacing::{Gaps, Justification, Spacing};
 use crate::layout::style_metrics::{BoxMetrics, StyleMetrics, inline_box_placement};
 use crate::layout::whitespace::whitespace_hangs;
 use crate::layout::{ContentWidths, LineMetrics, Style};
 use crate::resolve::ResolvedStyle;
 use crate::style::Brush;
+use crate::{FloatedBox, InlineBox};
 use crate::{IndentOptions, LineHeight, OverflowWrap, TextWrapMode, WhiteSpaceCollapse};
 use core::range::Range;
 
 use alloc::string::String;
 use alloc::vec::Vec;
 use parlance::BidiLevel;
-use parley_engine::shape::{ReshapedText, Whitespace};
+use parley_engine::shape::{ReshapedText, ShapedCluster, Whitespace};
 use parley_engine::{ShapedRun, ShapedSlice, ShapedText};
 
 /// `HarfRust`-based run data
@@ -424,7 +424,39 @@ impl<B: Brush> LayoutData<B> {
     /// - min-content width: any conditionally-hanging suffix hangs in full, so all hanging
     ///   whitespace hangs in full.
     pub(crate) fn calculate_content_widths(&self) -> ContentWidths {
-        ContentWidthsMeasurer::new(self.indent_amount, self.indent_options).measure(self)
+        ContentWidthsMeasurer::new(self.indent_amount, self.indent_options)
+            .measure(self, |cluster, _| fixed_width(cluster.advance))
+    }
+
+    pub(crate) fn calculate_content_widths_with(
+        &self,
+        mut inline_box_widths: impl FnMut(&InlineBox) -> ContentWidths,
+    ) -> ContentWidths {
+        if self.inline_boxes.is_empty() {
+            return self.calculate_content_widths();
+        }
+
+        ContentWidthsMeasurer::new(self.indent_amount, self.indent_options).measure(
+            self,
+            |cluster, slice| {
+                if cluster.is_inline_object() {
+                    let text_byte =
+                        slice.characters_in(cluster.chars_range())[0].text_byte_start as usize;
+                    let index = inline_object_box_index(&self.inline_boxes, text_byte);
+                    inline_box_widths(&self.inline_boxes[index].inline_box)
+                } else {
+                    fixed_width(cluster.advance)
+                }
+            },
+        )
+    }
+}
+
+#[inline(always)]
+fn fixed_width(width: f32) -> ContentWidths {
+    ContentWidths {
+        min: width,
+        max: width,
     }
 }
 
@@ -515,7 +547,11 @@ impl ContentWidthsMeasurer {
     }
 
     #[inline(always)]
-    fn measure<B: Brush>(mut self, layout_data: &LayoutData<B>) -> ContentWidths {
+    fn measure<B: Brush>(
+        mut self,
+        layout_data: &LayoutData<B>,
+        mut cluster_widths: impl FnMut(&ShapedCluster, ShapedSlice<'_>) -> ContentWidths,
+    ) -> ContentWidths {
         for (run_idx, run) in layout_data.runs.iter().enumerate() {
             let slice = layout_data.shaped_text.run_slice(run_idx as u32);
             let run_spacing = run.spacing;
@@ -534,6 +570,7 @@ impl ContentWidthsMeasurer {
                     run_spacing,
                     can_hang,
                     is_rtl,
+                    &mut cluster_widths,
                 );
             } else {
                 self.measure_text_run::<B, true>(
@@ -542,6 +579,7 @@ impl ContentWidthsMeasurer {
                     run_spacing,
                     can_hang,
                     is_rtl,
+                    &mut cluster_widths,
                 );
             }
         }
@@ -583,6 +621,7 @@ impl ContentWidthsMeasurer {
         spacing: Spacing,
         can_hang: bool,
         is_rtl: bool,
+        cluster_widths: &mut impl FnMut(&ShapedCluster, ShapedSlice<'_>) -> ContentWidths,
     ) {
         let clusters = slice.shaped_clusters();
         // The cluster index at which nothing has been placed on the current line yet, if any.
@@ -624,7 +663,10 @@ impl ContentWidthsMeasurer {
                 continue;
             }
 
-            let mut advance = cluster.advance;
+            let ContentWidths {
+                min: mut min_advance,
+                max: mut max_advance,
+            } = cluster_widths(cluster, slice);
             if SPACED {
                 let owns_gap = if is_rtl {
                     is_atom_start
@@ -634,11 +676,12 @@ impl ContentWidthsMeasurer {
                         .is_none_or(|next| next.is_grapheme_start())
                 };
                 if owns_gap {
-                    advance += gap;
+                    min_advance += gap;
+                    max_advance += gap;
                 }
             }
-            self.running_min_width += advance;
-            self.running_max_width += advance;
+            self.running_min_width += min_advance;
+            self.running_max_width += max_advance;
 
             // A cluster hangs if all of its characters hang. Its first character is checked via the
             // cached flags so the common case never touches `characters`.
@@ -655,7 +698,7 @@ impl ContentWidthsMeasurer {
                             )
                         }));
             if hangs {
-                self.running_hanging_whitespace += advance;
+                self.running_hanging_whitespace += min_advance;
                 self.hangs_conditionally =
                     style.white_space_collapse == WhiteSpaceCollapse::Preserve;
             } else {
