@@ -65,6 +65,42 @@ fn float_simple() {
     render_and_check_float_layout(&mut env, &layout, &floated_boxes);
 }
 
+/// A floated box inside a word that doesn't fit on the line is yielded before the line is broken
+/// at the preceding space, and then again on the next line.
+#[test]
+fn float_yielded_again_after_earlier_break() {
+    let mut env = TestEnv::new(test_name!(), None);
+
+    let text = "aaaa bbbbbbbb";
+    let mut builder = env.ranged_builder(text);
+    builder.push_floated_box(FloatedBox { id: 0, index: 9 });
+    let mut layout = builder.build(text);
+
+    // Wide enough for "aaaa bbbb" but not for the whole text
+    layout.break_all_lines(None);
+    let max_advance = layout.full_width() * 0.85;
+
+    let mut events = Vec::new();
+    let mut breaker = layout.break_lines();
+    breaker.state_mut().set_layout_max_advance(max_advance);
+    breaker.state_mut().set_line_max_advance(max_advance);
+    while let Some(yield_data) = breaker.break_next() {
+        match yield_data {
+            YieldData::FloatedBox(data) => events.push(("float", data.index)),
+            YieldData::LineBreak(_) => {
+                events.push(("line", breaker.state().next_floated_box_index()));
+            }
+            YieldData::MaxHeightExceeded(_) => unreachable!(),
+        }
+    }
+    breaker.finish();
+
+    assert_eq!(
+        events,
+        [("float", 0), ("line", 0), ("float", 0), ("line", 1)]
+    );
+}
+
 fn render_and_check_float_layout(
     env: &mut TestEnv,
     layout: &Layout<ColorBrush>,

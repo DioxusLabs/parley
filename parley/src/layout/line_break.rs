@@ -830,6 +830,17 @@ impl BreakerState {
             && self.line.box_metrics.line_height() > self.line_max_height;
     }
 
+    /// Get the index (within [`Layout::floated_boxes`]) of the next floated box that will be yielded.
+    ///
+    /// A floated box is yielded as soon as the text following it is reached. If the line is then
+    /// broken at an earlier opportunity the box is yielded again on a later line, so when a line
+    /// break is yielded, the boxes yielded during that line whose index is at least this one have
+    /// not been passed yet.
+    #[inline(always)]
+    pub fn next_floated_box_index(&self) -> usize {
+        self.floated_box_idx
+    }
+
     /// Get the max-advance of the entire layout
     #[inline(always)]
     pub fn layout_max_advance(&self) -> f32 {
