@@ -259,6 +259,73 @@ fn inbox_content_width() {
 }
 
 #[test]
+fn content_widths_with_no_inline_boxes() {
+    let mut env = TestEnv::new(test_name!(), None);
+    for text in ["", "one two\nthree"] {
+        let layout = env.ranged_builder(text).build(text);
+        let expected = layout.calculate_content_widths();
+        let widths = layout.calculate_content_widths_with(|_| {
+            panic!("callback should not run without inline boxes")
+        });
+        assert_eq!((widths.min, widths.max), (expected.min, expected.max));
+    }
+}
+
+#[test]
+fn content_widths_with_inline_boxes() {
+    let mut env = TestEnv::new(test_name!(), None);
+    let text = "A\u{FFFC}\nB C\u{FFFC}";
+    let mut builder = env.ranged_builder(text);
+    for (id, index) in [(0, 1), (1, 8)] {
+        builder.push_inline_box(InlineBox {
+            id,
+            index,
+            width: 10.0,
+            height: 10.0,
+            baseline: None,
+            vertical_align: VerticalAlign::BASELINE,
+        });
+    }
+    builder.push_floated_box(FloatedBox { id: 2, index: 0 });
+    let layout = builder.build(text);
+
+    let stored_widths = layout.calculate_content_widths();
+    let widths = layout.calculate_content_widths_with(|b| ContentWidths {
+        min: b.width,
+        max: b.width,
+    });
+    assert_eq!(
+        (widths.min, widths.max),
+        (stored_widths.min, stored_widths.max)
+    );
+
+    let mut calls = Vec::new();
+    let widths = layout.calculate_content_widths_with(|b| {
+        calls.push(b.id);
+        match b.id {
+            0 => ContentWidths {
+                min: 80.0,
+                max: 120.0,
+            },
+            1 => ContentWidths {
+                min: 50.0,
+                max: 200.0,
+            },
+            _ => unreachable!(),
+        }
+    });
+    assert_eq!(calls, [0, 1]);
+    assert_eq!(widths.min, 80.0);
+    assert!((widths.max - (single_line_width(&mut env, "B C") + 200.0)).abs() < 1e-3);
+
+    let widths = layout.calculate_content_widths();
+    assert_eq!(
+        (widths.min, widths.max),
+        (stored_widths.min, stored_widths.max)
+    );
+}
+
+#[test]
 fn content_widths_max_floored_by_min() {
     let mut env = TestEnv::new(test_name!(), None);
 
