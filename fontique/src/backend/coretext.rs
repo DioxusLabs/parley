@@ -10,7 +10,7 @@ use alloc::string::ToString;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ptr::{null, null_mut};
-use hashbrown::{HashMap, HashSet};
+use hashbrown::HashMap;
 use objc2_core_foundation::{
     CFArray, CFDictionary, CFRange, CFRetained, CFString, CFType, CFURL, CFURLPathStyle,
 };
@@ -96,8 +96,7 @@ fn scan_system_fonts() -> Option<scan::ScannedCollection> {
     let descriptors: CFRetained<CFArray<CTFontDescriptor>> =
         unsafe { CFRetained::cast_unchecked(descriptors) };
 
-    // Collect unique font file paths to avoid redundant scanning.
-    let mut paths: HashSet<PathBuf> = HashSet::new();
+    let mut paths = Vec::new();
     for index in 0..descriptors.len() {
         let Some(descriptor) = descriptors.get(index) else {
             continue;
@@ -123,13 +122,13 @@ fn scan_system_fonts() -> Option<scan::ScannedCollection> {
 
         let path = PathBuf::from(path_cf.to_string());
         if path.exists() {
-            paths.insert(path);
+            paths.push(path);
         }
     }
 
     // Apple hides certain fonts from CTFontCollection (notably SFNS.ttf, the San Francisco
     // system UI font). Scanning Library/Fonts directories catches what CoreText omits.
-    paths.extend(library_font_files());
+    let paths = scan::dedup_paths_preserving_order(paths, library_font_files());
 
     if paths.is_empty() {
         return None;
