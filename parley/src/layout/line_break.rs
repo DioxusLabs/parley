@@ -67,6 +67,8 @@ struct LineState {
     /// While this is set, [`BreakerState::cluster_idx`] and `clusters.end` index the reshaped
     /// start's shaped clusters.
     in_reshaped_start: bool,
+    /// Whether the line's advance includes reshaped start clusters, even after we leave them.
+    used_reshaped_start: bool,
     items: Range<usize>,
     /// The line's characters, as a range into [`ShapedText::characters`].
     ///
@@ -96,6 +98,7 @@ impl LineState {
     fn reset(&mut self) {
         self.x = 0.0;
         self.in_reshaped_start = false;
+        self.used_reshaped_start = false;
         self.box_metrics.reset();
         self.num_word_separators = 0;
     }
@@ -1052,15 +1055,57 @@ impl<'a, B: Brush> BreakLines<'a, B> {
             &mut state.contributed,
             &mut state.subtrees,
         );
+    }
 
+    #[inline]
+    fn maybe_reshape_start(&mut self, max_advance: f32) {
+        let line = &self.state.line;
+        if line.chars.start == line.chars.end
+            && !line.used_reshaped_start
+            && edge_is_unsafe_to_break(
+                &self.layout.data.shaped_text,
+                line.chars.start,
+                line.clusters.start,
+            )
+        {
+            self.prepare_reshaped_start(max_advance);
+        }
+    }
+
+    #[cold]
+    fn prepare_reshaped_start(&mut self, max_advance: f32) {
+        let state = &mut self.state;
         let data = &self.layout.data;
         let (text, shaped_text) = (&data.text, &data.shaped_text);
         let line = &mut state.line;
-        if edge_is_unsafe_to_break(shaped_text, line.chars.start, line.clusters.start)
-            && let Some(start) =
-                reshaped_start(&mut self.reshaper, text, shaped_text, line.chars.start)
+        let clusters = shaped_text.shaped_clusters();
+        if max_advance.is_finite()
+            && let Some(first) = clusters.get(line.clusters.start as usize)
+            && first.chars_range().start == line.chars.start
+        {
+            let run_index = shaped_text
+                .runs()
+                .partition_point(|run| run.characters_range.end <= line.chars.start);
+            let run_end = shaped_text.runs()[run_index].shaped_clusters_range.end;
+            let mut advance = first.advance;
+            for cluster in &clusters[line.clusters.start as usize + 1..run_end as usize] {
+                if advance > max_advance {
+                    return;
+                }
+                if cluster.is_grapheme_start() && cluster.is_safe_to_break_before() {
+                    break;
+                }
+                advance += cluster.advance;
+            }
+            if advance > max_advance {
+                return;
+            }
+        }
+        // If the start is inside a source cluster, we need reshaping to walk its remaining text.
+        if let Some(start) = reshaped_start(&mut self.reshaper, text, shaped_text, line.chars.start)
         {
             line.in_reshaped_start = true;
+            line.used_reshaped_start = true;
             state.cluster_idx = start.shaped_clusters_range().start;
         }
     }
@@ -1118,16 +1163,15 @@ impl<'a, B: Brush> BreakLines<'a, B> {
         // We explicitly test whether we're ending the line in the reshaped start of the line, as we
         // can't pass reshaped clusters' indices into `edge_is_unsafe_to_break`. Such lines need to
         // be reshaped as a whole.
-        let end_is_unsafe_to_break = line.in_reshaped_start
-            || edge_is_unsafe_to_break(
-                &self.layout.data.shaped_text,
-                line.chars.end,
-                line.clusters.end,
-            );
+        let shaped_text = &self.layout.data.shaped_text;
+        let needs_reshape = line.in_reshaped_start
+            || edge_is_unsafe_to_break(shaped_text, line.chars.end, line.clusters.end)
+            || (!line.used_reshaped_start
+                && edge_is_unsafe_to_break(shaped_text, line.chars.start, line.clusters.start));
 
         // Note that, if the end needs no reshaping, reshaping changes only the line's start. We
         // already took that into account when fitting the line.
-        end_is_unsafe_to_break && overflows(self, max_advance, position)
+        needs_reshape && overflows(self, max_advance, position)
     }
 
     /// Attempt breaking the line again, this time ending it before the opportunity at `position`
@@ -1293,14 +1337,14 @@ impl<'a, B: Brush> BreakLines<'a, B> {
         if self.done {
             return None;
         }
+        let line_indent = self.resolve_indent();
+        let max_advance = self.state.line_max_advance - line_indent;
+        self.maybe_reshape_start(max_advance);
         match &mut self.prev_state {
             Some(prev_state) => prev_state.clone_from(&self.state),
             None => self.prev_state = Some(self.state.clone()),
         }
 
-        let line_indent = self.resolve_indent();
-
-        let max_advance = self.state.line_max_advance - line_indent;
         let fit_max_advance = max_advance.min(self.step_back_max_advance);
 
         // The text index of the next floated box.
@@ -1556,6 +1600,7 @@ impl<'a, B: Brush> BreakLines<'a, B> {
         }
 
         let line_indent = self.resolve_indent();
+        self.maybe_reshape_start(f32::INFINITY);
 
         let characters = self.layout.data.shaped_text.characters();
         // The exclusive end of the line's character range.
@@ -2138,29 +2183,36 @@ fn reshape_line(
     shaped_text: &ShapedText,
     line: &LineState,
 ) -> (PendingLine<'static>, f32) {
-    let (start, start_slice) = reshaper.measure_start(text, shaped_text, line.chars.start, None);
     // We've walked the reshaped start of the line at least partially, and so part of the line's
-    // advance delta will already be in `line.x`.
-    //
-    // The following calculates how much of that delta is already in `line.x`.
-    let already_applied_delta = match start_slice {
-        // The line ends inside its reshaped start, so we walked only part of it.
-        Some(slice) if line.chars.end < slice.char_range().end => {
-            let advance = |clusters: &[ShapedCluster]| -> f32 {
-                clusters
-                    .iter()
-                    .take_while(|cluster| cluster.chars_range().start < line.chars.end)
-                    .map(|cluster| cluster.advance)
-                    .sum()
-            };
-            advance(slice.shaped_clusters())
-                - advance(&shaped_text.shaped_clusters()[line.clusters.start as usize..])
+    // advance delta may already be in `line.x`.
+    let already_applied_delta = if line.used_reshaped_start {
+        let (start, start_slice) =
+            reshaper.measure_start(text, shaped_text, line.chars.start, None);
+        match start_slice {
+            // The line ends inside its reshaped start, so we walked only part of it.
+            Some(slice) if line.chars.end < slice.char_range().end => {
+                let advance = |clusters: &[ShapedCluster]| -> f32 {
+                    clusters
+                        .iter()
+                        .take_while(|cluster| cluster.chars_range().start < line.chars.end)
+                        .map(|cluster| cluster.advance)
+                        .sum()
+                };
+                advance(slice.shaped_clusters())
+                    - advance(&shaped_text.shaped_clusters()[line.clusters.start as usize..])
+            }
+            // We walked the whole reshaped start.
+            _ => start.advance_delta(),
         }
-        // We walked the whole reshaped start (including if there is no reshaped start).
-        _ => start.advance_delta(),
+    } else {
+        0.0
     };
-    let end = reshaper.measure_end(text, shaped_text, line.chars.end, None);
-    let pending = reshaper.line(text, shaped_text, &start, &end);
+    let pending = reshaper.measure_line(
+        text,
+        shaped_text,
+        (line.chars.start, None),
+        (line.chars.end, None),
+    );
     (
         pending,
         line.x + (pending.advance_delta() - already_applied_delta),
@@ -2468,7 +2520,55 @@ fn reorder_line_items(runs: &mut [LineItemData]) {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use fontique::{Blob, Collection, CollectionOptions};
+
     use super::{BoxMetrics, BreakerState};
+    use crate::{FontContext, FontFamily, LayoutContext, StyleProperty, WordBreak};
+
+    #[test]
+    fn break_all_long_thai_run() {
+        let mut fonts = FontContext {
+            collection: Collection::new(CollectionOptions {
+                shared: false,
+                system_fonts: false,
+            }),
+            source_cache: Default::default(),
+        };
+        let roboto =
+            include_bytes!("../../../parley_dev/assets/fonts/roboto_fonts/Roboto-Regular.ttf");
+        fonts
+            .collection
+            .register_fonts(Blob::new(Arc::new(roboto.as_slice())), None);
+        let text = "\u{0E33}".repeat(4096);
+        let mut context = LayoutContext::<()>::new();
+        let mut builder = context.ranged_builder(&mut fonts, &text, 1.0, false);
+        builder.push_default(StyleProperty::FontFamily(FontFamily::named("Roboto")));
+        builder.push_default(StyleProperty::WordBreak(WordBreak::BreakAll));
+        let mut layout = builder.build(&text);
+        let mut breaker = layout.break_lines();
+        breaker.state_mut().set_layout_max_advance(200.0);
+        breaker.state_mut().set_line_max_advance(200.0);
+        assert!(breaker.break_next().is_some());
+        assert!(breaker.break_next().is_some());
+        assert!(
+            !breaker
+                .prev_state
+                .as_ref()
+                .unwrap()
+                .line
+                .used_reshaped_start
+        );
+        breaker.break_remaining(200.0);
+
+        assert_eq!(layout.lines().count(), 293);
+        for (line, start) in layout.lines().zip((0..text.len()).step_by(42)) {
+            let end = (start + 42).min(text.len());
+            assert_eq!(line.text_range(), start..end);
+            assert_eq!(line.metrics().advance, (end - start) as f32 / 3.0 * 14.1875);
+        }
+    }
 
     #[test]
     fn subtree_extents_restored_at_break_opportunities() {

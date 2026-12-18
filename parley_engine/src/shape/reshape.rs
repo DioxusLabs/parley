@@ -287,6 +287,9 @@ enum SpliceMode {
     /// Splice at the nearest cluster that is marked [`ShapedCluster::is_safe_to_break_before`].
     Fast,
 
+    /// Find the fast splice point for the line start without reshaping.
+    FastProbe,
+
     /// Splice at the nearest cluster that is marked [`ShapedCluster::is_safe_to_concat_before`] in
     /// both the source and the reshaped fragment.
     Exact,
@@ -307,7 +310,7 @@ impl SpliceMode {
             false
         } else {
             match self {
-                Self::Fast => cluster.is_safe_to_break_before(),
+                Self::Fast | Self::FastProbe => cluster.is_safe_to_break_before(),
                 Self::Exact => cluster.is_safe_to_concat_before(),
             }
         }
@@ -507,6 +510,63 @@ impl Reshaper {
     ) -> LineEnd<'e> {
         self.reshape_line_end(text, shaped, line_end_char, edit, SpliceMode::Fast, None)
             .expect("an unbounded line end can't overlap a line start")
+    }
+
+    /// Measure a line without shaping overlapping start and end fragments.
+    ///
+    /// The positions and edits have the same requirements as for
+    /// [`Self::measure_start`], [`Self::measure_end`], and [`Self::line`].
+    #[expect(clippy::cast_possible_truncation, reason = "Deferred")]
+    pub fn measure_line<'e>(
+        &mut self,
+        text: &str,
+        shaped: &ShapedText,
+        (line_start_char, start_edit): (u32, Option<Edit<'e>>),
+        (line_end_char, end_edit): (u32, Option<Edit<'e>>),
+    ) -> PendingLine<'e> {
+        let clusters = shaped.shaped_clusters();
+        let start = LineStart {
+            line_start_char,
+            start_edit,
+            start_fragment: None,
+            source_clusters_start: clusters
+                .partition_point(|c| c.chars_range().start < line_start_char)
+                as u32,
+            advance_delta: 0.,
+        };
+        let end = LineEnd {
+            line_end_char,
+            end_edit,
+            end_fragment: None,
+            source_clusters_end: clusters.partition_point(|c| c.chars_range().start < line_end_char)
+                as u32,
+            advance_delta: 0.,
+        };
+        if line_start_char == line_end_char {
+            return self.line(text, shaped, &start, &end);
+        }
+        let Some(start_splice) = self.reshape_line_start(
+            text,
+            shaped,
+            line_start_char,
+            start_edit,
+            SpliceMode::FastProbe,
+            Some(&end),
+        ) else {
+            return self.reshape_whole_line(text, shaped, start, end);
+        };
+        let Some(end) = self.reshape_line_end(
+            text,
+            shaped,
+            line_end_char,
+            end_edit,
+            SpliceMode::Fast,
+            Some(&start_splice),
+        ) else {
+            return self.reshape_whole_line(text, shaped, start, end);
+        };
+        let (start, _) = self.measure_start(text, shaped, line_start_char, start_edit);
+        self.line(text, shaped, &start, &end)
     }
 
     /// Create the line from `start` to `end`.
@@ -732,15 +792,19 @@ impl Reshaper {
             return Some(line_start);
         }
 
-        while !can_splice_before(splice_cluster, splice) {
+        while splice_cluster <= max_splice_cluster && !can_splice_before(splice_cluster, splice) {
             splice_cluster += 1;
+        }
+        if splice_cluster > max_splice_cluster {
+            return None;
+        }
+        if splice == SpliceMode::FastProbe {
+            line_start.source_clusters_start = splice_cluster as u32;
+            return Some(line_start);
         }
 
         let advance = loop {
             if splice == SpliceMode::Fast || splice_cluster == run_end_cluster {
-                if splice_cluster > max_splice_cluster {
-                    return None;
-                }
                 let fragment = Fragment {
                     run: run_index as u32,
                     chars: (line_start_char, first_char_idx_of_cluster(splice_cluster)),
@@ -888,7 +952,7 @@ impl Reshaper {
             return Some(line_end);
         }
 
-        while !can_splice_before(splice_cluster, splice) {
+        while splice_cluster >= min_splice_cluster && !can_splice_before(splice_cluster, splice) {
             splice_cluster -= 1;
         }
 
@@ -920,7 +984,8 @@ impl Reshaper {
             // Let the next attempt take this slot.
             self.cache.recent[slot / 2] = 1 - slot % 2;
             splice_cluster -= 1;
-            while !can_splice_before(splice_cluster, splice) {
+            while splice_cluster >= min_splice_cluster && !can_splice_before(splice_cluster, splice)
+            {
                 splice_cluster -= 1;
             }
         };
@@ -1399,6 +1464,15 @@ mod tests {
                         }
                         let end = reshaper.measure_end(text, &shaped, q, edits[1]);
                         let fast = reshaper.line(text, &shaped, &start, &end);
+                        let measured =
+                            reshaper.measure_line(text, &shaped, (p, edits[0]), (q, edits[1]));
+                        assert_eq!(measured.advance_delta(), fast.advance_delta());
+                        let measured = reshaper.push_line(text, &shaped, &measured, &mut out);
+                        let pushed_fast = reshaper.push_line(text, &shaped, &fast, &mut out);
+                        assert_eq!(
+                            line_clusters(&shaped, &out, measured),
+                            line_clusters(&shaped, &out, pushed_fast),
+                        );
                         for (line, exact) in [
                             (fast, false),
                             (reshaper.make_exact(text, &shaped, fast), true),
@@ -1421,6 +1495,33 @@ mod tests {
         assert!(
             fast_misses > 0,
             "We expect some misses for the 'fast' reshaping, so that we're actually exercising `make_exact`"
+        );
+    }
+
+    #[test]
+    fn measure_line_skips_overlapping_fragments() {
+        let text = "\u{0E33}".repeat(100);
+        let shaped = shape_with_font_selector(
+            &text,
+            FontForChar {
+                ch: '\u{0E33}',
+                font: font_instance(ROBOTO),
+                other_font: font_instance(ROBOTO),
+            },
+            false,
+        );
+        let mut reshaper = Reshaper::default();
+        let line = reshaper.measure_line(&text, &shaped, (14, None), (28, None));
+        assert_eq!(line.start.start_fragment.unwrap().chars, (14, 28));
+        assert!(line.end.end_fragment.is_none());
+        assert_eq!(
+            reshaper
+                .cache
+                .slots
+                .iter()
+                .filter_map(|slot| slot.chars)
+                .collect::<Vec<_>>(),
+            [(14, 28)],
         );
     }
 
