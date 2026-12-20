@@ -637,7 +637,7 @@ pub(crate) mod tests {
 
     use icu_properties::{CodePointSetData, props::DefaultIgnorableCodePoint};
     use linebender_resource_handle::{Blob, FontData};
-    use parlance::Synthesis;
+    use parlance::{FontFeature, Synthesis, Tag};
     use parley_data::Properties;
 
     use crate::{
@@ -780,6 +780,38 @@ pub(crate) mod tests {
         produce_safe_to_concat_flags: bool,
     ) -> ShapedText {
         shape_runs_with_features(text, fonts, &[], &[], produce_safe_to_concat_flags)
+    }
+
+    #[test]
+    fn later_overlapping_features_win() {
+        let liga = |value, range: core::ops::Range<u32>| RangedFeature {
+            feature: FontFeature::new(Tag::new(b"liga"), value),
+            range: range.into(),
+        };
+        let first = liga(1, 0..2);
+        let whole = liga(0, 0..4);
+        let last = liga(1, 2..4);
+
+        for (features, expected) in [
+            (&[first, whole][..], &[0..1, 1..2, 2..3, 3..4][..]),
+            (&[whole, last][..], &[0..1, 1..2, 2..4][..]),
+            (&[first, whole, last][..], &[0..1, 1..2, 2..4][..]),
+        ] {
+            let shaped = shape_runs_with_features(
+                "fifi",
+                SingleFont(font_instance(ROBOTO)),
+                &[],
+                &[features],
+                false,
+            );
+            let clusters: Vec<_> = shaped
+                .run_slice(0)
+                .shaped_clusters()
+                .iter()
+                .map(|cluster| cluster.chars_range())
+                .collect();
+            assert_eq!(clusters, expected);
+        }
     }
 
     /// A run can shape into no glyphs at all: `HarfRust` normally shapes `default-ignorable`

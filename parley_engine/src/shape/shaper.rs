@@ -35,18 +35,11 @@ impl RangedFeature {
             "feature range {:?} is invalid for run of length {run_len}",
             self.range,
         );
-        // If a feature spans the entire run, we convert them into a HarfRust feature with global
-        // range. That uses slightly faster code paths in HarfRust.
-        let end = if self.range.start == 0 && self.range.end == run_len {
-            harfrust::Feature::GLOBAL_END
-        } else {
-            self.range.end
-        };
         harfrust::Feature {
             tag: harfrust::Tag::new(&self.feature.tag.to_bytes()),
             value: u32::from(self.feature.value),
             start: self.range.start,
-            end,
+            end: self.range.end,
         }
     }
 }
@@ -320,7 +313,20 @@ fn shape_segment<S: FontSelector>(
         let run_len = (range.char_range.end - range.char_range.start) as u32;
         scx.features.clear();
         scx.features
-            .extend(options.features.iter().map(|f| f.to_harfrust(run_len)));
+            .extend(options.features.iter().enumerate().map(|(index, feature)| {
+                let mut hb_feature = feature.to_harfrust(run_len);
+                // A later ranged setting for this tag makes HarfRust apply all its
+                // ranged settings over the global value, including earlier ones.
+                if hb_feature.start == 0
+                    && hb_feature.end == run_len
+                    && !options.features[index + 1..]
+                        .iter()
+                        .any(|later| later.feature.tag == feature.feature.tag)
+                {
+                    hb_feature.end = harfrust::Feature::GLOBAL_END;
+                }
+                hb_feature
+            }));
         let face = cache::ShapeDataKey::new(font.font.data.id(), font.font.index);
         // Create harfrust font instance
         let base_font = scx.shape_data_cache.entry(face, || {
