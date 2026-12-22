@@ -18,7 +18,10 @@ use accesskit::{
     TreeUpdate,
 };
 use parley::editing::{Cursor, PlainEditorDriver, Selection};
-use parley::layout::{Affinity, Alignment, Cluster, ClusterPath, Layout, LineMetrics, Run, Style};
+use parley::layout::{
+    Affinity, Alignment, Cluster, ClusterPath, Layout, LayoutRef, LineMetrics, ParagraphLayouts,
+    Run, Style,
+};
 use parley::style::{Brush, FontStyle};
 use skrifa::{
     FontRef,
@@ -30,7 +33,51 @@ use skrifa::{
 /// AccessKit's `word_starts` are `u8`s, so a span can't describe more characters than that.
 const MAX_CHARACTERS_PER_SPAN: usize = u8::MAX as usize + 1;
 
-/// Maps a Parley [`Layout`] onto a tree of AccessKit [`Role::TextRun`] nodes.
+/// Text laid out with either a single [`Layout`], or one for each of its paragraphs.
+pub trait TextLayout<B: Brush> {
+    /// The index of the paragraph containing the character at `byte_index`, or of the last
+    /// paragraph if `byte_index` is at the end of the text.
+    fn paragraph_index(&self, byte_index: usize) -> usize;
+
+    /// The layout of the paragraph at `index`, and the byte index of its start in the text.
+    fn paragraph(&self, index: usize) -> Option<(&Layout<B>, usize)>;
+
+    fn as_layout_ref(&self) -> LayoutRef<'_, B>;
+}
+
+impl<B: Brush> TextLayout<B> for Layout<B> {
+    fn paragraph_index(&self, _byte_index: usize) -> usize {
+        0
+    }
+
+    fn paragraph(&self, index: usize) -> Option<(&Self, usize)> {
+        (index == 0).then_some((self, 0))
+    }
+
+    fn as_layout_ref(&self) -> LayoutRef<'_, B> {
+        self.into()
+    }
+}
+
+impl<B: Brush> TextLayout<B> for ParagraphLayouts<B> {
+    fn paragraph_index(&self, byte_index: usize) -> usize {
+        self.paragraph_index(byte_index)
+    }
+
+    fn paragraph(&self, index: usize) -> Option<(&Layout<B>, usize)> {
+        let paragraph = self.paragraphs().get(index)?;
+        Some((paragraph.layout(), paragraph.text_range().start))
+    }
+
+    fn as_layout_ref(&self) -> LayoutRef<'_, B> {
+        self.into()
+    }
+}
+
+/// The index of a paragraph, and the path of a cluster in its layout.
+type ParagraphClusterPath = (usize, ClusterPath);
+
+/// Maps a Parley [`TextLayout`] onto a tree of AccessKit [`Role::TextRun`] nodes.
 ///
 /// The same instance should be reused across accessibility passes for a given layout, so
 /// that unchanged parts of the text keep their node IDs. Call [`Self::build_nodes`] on
@@ -48,13 +95,13 @@ pub struct LayoutAccessibility {
     // is kept across accessibility passes.
     span_ids: Vec<NodeId>,
     // Map from node ID to the path of the span's first cluster.
-    span_paths_by_access_id: HashMap<NodeId, ClusterPath>,
+    span_paths_by_access_id: HashMap<NodeId, ParagraphClusterPath>,
     // Map from cluster path to the cluster's position within its span. This
     // allows `cursor_to_access_position` to complete in O(1), rather than
     // worst-case O(n) where n is the length of the run. It also means that the
     // logic for when to start a new span, including the limitation on the
     // number of characters per span, only needs to live in `build_nodes`.
-    span_positions_by_cluster_path: HashMap<ClusterPath, SpanPosition>,
+    span_positions_by_cluster_path: HashMap<ParagraphClusterPath, SpanPosition>,
 }
 
 /// The position of a cluster within its accessibility span.
@@ -86,7 +133,7 @@ impl LayoutAccessibility {
     pub fn build_nodes<B: Brush>(
         &mut self,
         text: &str,
-        layout: &Layout<B>,
+        layout: &impl TextLayout<B>,
         update: &mut TreeUpdate,
         parent_node: &mut Node,
         mut next_node_id: impl FnMut() -> NodeId,
@@ -99,6 +146,36 @@ impl LayoutAccessibility {
         // The number of spans started so far, which is also the logical index
         // of the next span to start.
         let mut spans_started = 0;
+        let paragraphs = (0..).map_while(|index| layout.paragraph(index));
+        for (paragraph_index, (layout, text_start)) in paragraphs.enumerate() {
+            self.build_paragraph_nodes(
+                &text[text_start..],
+                paragraph_index,
+                layout,
+                &mut spans_started,
+                update,
+                parent_node,
+                &mut next_node_id,
+                x_offset,
+                y_offset,
+                &set_brush_properties,
+            );
+        }
+    }
+
+    fn build_paragraph_nodes<B: Brush>(
+        &mut self,
+        text: &str,
+        paragraph_index: usize,
+        layout: &Layout<B>,
+        spans_started: &mut usize,
+        update: &mut TreeUpdate,
+        parent_node: &mut Node,
+        next_node_id: &mut impl FnMut() -> NodeId,
+        x_offset: f64,
+        y_offset: f64,
+        set_brush_properties: &impl Fn(&mut Node, &Style<B>),
+    ) {
         // Reuse scratch space for storing a sorted list of runs.
         let mut runs = Vec::new();
         let alignment = layout.alignment();
@@ -128,9 +205,16 @@ impl LayoutAccessibility {
             if layout.text_len() == 0 {
                 // The line of an empty layout has no runs, but AccessKit needs a text run to put
                 // the caret in.
-                if self.span_ids.is_empty() {
-                    self.span_ids.push(next_node_id());
-                }
+                let path = (paragraph_index, ClusterPath::default());
+                let id = self.start_span(next_node_id, *spans_started, path);
+                self.span_positions_by_cluster_path.insert(
+                    path,
+                    SpanPosition {
+                        span_index: *spans_started,
+                        character_index: 0,
+                    },
+                );
+                *spans_started += 1;
                 let mut node = Node::new(Role::TextRun);
                 node.set_text_direction(if layout.is_rtl() {
                     TextDirection::RightToLeft
@@ -151,26 +235,21 @@ impl LayoutAccessibility {
                     Vec::new(),
                     Vec::new(),
                 );
-                add_span(update, parent_node, self.span_ids[0], node);
+                add_span(update, parent_node, id, node);
             }
 
             for (run, run_offset) in runs.drain(..) {
-                let mut span_path = run_start_path(line_index, &run);
-                let (mut id, mut node) = self.span_id_and_node(
-                    &mut next_node_id,
-                    spans_started,
-                    &run,
-                    alignment,
-                    span_path,
-                );
-                spans_started += 1;
+                let mut span_path = (paragraph_index, run_start_path(line_index, &run));
+                let (mut id, mut node) =
+                    self.span_id_and_node(next_node_id, *spans_started, &run, alignment, span_path);
+                *spans_started += 1;
                 if run.is_empty() {
                     // For empty runs, record the run's start so that a cursor in it can still be
                     // addressed.
                     self.span_positions_by_cluster_path.insert(
                         span_path,
                         SpanPosition {
-                            span_index: spans_started - 1,
+                            span_index: *spans_started - 1,
                             character_index: 0,
                         },
                     );
@@ -220,15 +299,15 @@ impl LayoutAccessibility {
                         word_starts.clear();
                         (id, node) = {
                             let (old_id, mut old_node) = (id, node);
-                            span_path = cluster.path();
+                            span_path = (paragraph_index, cluster.path());
                             let (new_id, mut new_node) = self.span_id_and_node(
-                                &mut next_node_id,
-                                spans_started,
+                                next_node_id,
+                                *spans_started,
                                 &run,
                                 alignment,
                                 span_path,
                             );
-                            spans_started += 1;
+                            *spans_started += 1;
                             link_spans(old_id, &mut old_node, new_id, &mut new_node);
                             add_span(update, parent_node, old_id, old_node);
                             (new_id, new_node)
@@ -255,10 +334,10 @@ impl LayoutAccessibility {
                     character_widths.push(cluster.advance());
                     span_advance += cluster.advance();
                     self.span_positions_by_cluster_path.insert(
-                        cluster.path(),
+                        (paragraph_index, cluster.path()),
                         SpanPosition {
                             // The current span is the last one started.
-                            span_index: spans_started - 1,
+                            span_index: *spans_started - 1,
                             character_index,
                         },
                     );
@@ -294,17 +373,26 @@ impl LayoutAccessibility {
     pub fn cursor_from_access_position<B: Brush>(
         &self,
         pos: &TextPosition,
-        layout: &Layout<B>,
+        layout: &impl TextLayout<B>,
     ) -> Option<Cursor> {
-        let span_path = self.span_paths_by_access_id.get(&pos.node)?;
-        let run = span_path.run(layout)?;
-        let index = run
-            .clusters()
-            .skip_while(|cluster| cluster.path() != *span_path)
-            .nth(pos.character_index)
-            .map(|cluster| cluster.text_range().start)
-            .unwrap_or(layout.text_len());
-        Some(Cursor::from_byte_index(layout, index, Affinity::Downstream))
+        let (paragraph_index, span_path) = self.span_paths_by_access_id.get(&pos.node)?;
+        let (paragraph, text_start) = layout.paragraph(*paragraph_index)?;
+        let index = if paragraph.text_len() == 0 {
+            0
+        } else {
+            span_path
+                .run(paragraph)?
+                .clusters()
+                .skip_while(|cluster| cluster.path() != *span_path)
+                .nth(pos.character_index)
+                .map(|cluster| cluster.text_range().start)
+                .unwrap_or(paragraph.text_len())
+        };
+        Some(Cursor::from_byte_index(
+            layout.as_layout_ref(),
+            text_start + index,
+            Affinity::Downstream,
+        ))
     }
 
     /// Convert a Parley [`Cursor`] into a position within the nodes built by
@@ -314,40 +402,44 @@ impl LayoutAccessibility {
     pub fn cursor_to_access_position<B: Brush>(
         &self,
         cursor: Cursor,
-        layout: &Layout<B>,
+        layout: &impl TextLayout<B>,
     ) -> Option<TextPosition> {
+        let paragraph_index = layout.paragraph_index(cursor.index());
+        let (layout, text_start) = layout.paragraph(paragraph_index)?;
+        let index = cursor.index() - text_start;
         if layout.text_len() == 0 {
-            // If the text is empty, just return the first node with a
-            // character index of 0.
+            // An empty paragraph has a single node.
+            let path = (paragraph_index, ClusterPath::default());
+            let position = self.span_positions_by_cluster_path.get(&path)?;
             return Some(TextPosition {
-                node: self.span_id(0)?,
+                node: self.span_id(position.span_index)?,
                 character_index: 0,
             });
         }
         // Prefer the downstream cluster except at the end of the text
         // where we'll choose the upstream cluster and add 1 to the
         // character index.
-        let (offset, path) = cursor
-            .downstream_cluster(layout)
+        let (offset, path) = Cluster::from_byte_index(layout, index)
             .map(|cluster| (0, cluster.path()))
             .or_else(|| {
-                cursor
-                    .upstream_cluster(layout)
+                Cluster::from_byte_index(layout, index.checked_sub(1)?)
                     .map(|cluster| (1, cluster.path()))
             })?;
         // If we're at the end of the layout and the layout ends with a newline
         // then make sure we use the "phantom" run at the end so that
         // AccessKit has correct visual geometry for the cursor.
         let (span_index, character_index) =
-            if cursor.index() == layout.text_len() && ends_with_hard_line_break(layout) {
+            if index == layout.text_len() && ends_with_hard_line_break(layout) {
                 let line_index = path.line_index() + 1;
                 let run = layout.get(line_index)?.runs().next()?;
                 let position = self
                     .span_positions_by_cluster_path
-                    .get(&run_start_path(line_index, &run))?;
+                    .get(&(paragraph_index, run_start_path(line_index, &run)))?;
                 (position.span_index, 0)
             } else {
-                let position = self.span_positions_by_cluster_path.get(&path)?;
+                let position = self
+                    .span_positions_by_cluster_path
+                    .get(&(paragraph_index, path))?;
                 (position.span_index, position.character_index + offset)
             };
         Some(TextPosition {
@@ -363,7 +455,7 @@ impl LayoutAccessibility {
     pub fn selection_from_access_selection<B: Brush>(
         &self,
         selection: &TextSelection,
-        layout: &Layout<B>,
+        layout: &impl TextLayout<B>,
     ) -> Option<Selection> {
         let anchor = self.cursor_from_access_position(&selection.anchor, layout)?;
         let focus = self.cursor_from_access_position(&selection.focus, layout)?;
@@ -377,11 +469,34 @@ impl LayoutAccessibility {
     pub fn selection_to_access_selection<B: Brush>(
         &self,
         selection: &Selection,
-        layout: &Layout<B>,
+        layout: &impl TextLayout<B>,
     ) -> Option<TextSelection> {
         let anchor = self.cursor_to_access_position(selection.anchor(), layout)?;
         let focus = self.cursor_to_access_position(selection.focus(), layout)?;
         Some(TextSelection { anchor, focus })
+    }
+
+    /// Returns the node ID for the span at `span_index`, and records where the span starts.
+    fn start_span(
+        &mut self,
+        next_node_id: &mut impl FnMut() -> NodeId,
+        span_index: usize,
+        span_path: ParagraphClusterPath,
+    ) -> NodeId {
+        // If we encountered this same span index in the previous
+        // accessibility pass, reuse the same AccessKit ID. Otherwise,
+        // allocate a new one. This enables stable node IDs when merely
+        // updating the content of existing spans.
+        let id = match self.span_ids.get(span_index) {
+            Some(id) => *id,
+            None => {
+                let id = next_node_id();
+                self.span_ids.push(id);
+                id
+            }
+        };
+        self.span_paths_by_access_id.insert(id, span_path);
+        id
     }
 
     fn span_id_and_node<B: Brush>(
@@ -390,21 +505,9 @@ impl LayoutAccessibility {
         span_index: usize,
         run: &Run<'_, B>,
         alignment: Option<Alignment>,
-        span_path: ClusterPath,
+        span_path: ParagraphClusterPath,
     ) -> (NodeId, Node) {
-        // If we encountered this same span index in the previous
-        // accessibility pass, reuse the same AccessKit ID. Otherwise,
-        // allocate a new one. This enables stable node IDs when merely
-        // updating the content of existing spans.
-        let id = match self.span_ids.get(span_index) {
-            Some(id) => *id,
-            None => {
-                let id = (*next_node_id)();
-                self.span_ids.push(id);
-                id
-            }
-        };
-        self.span_paths_by_access_id.insert(id, span_path);
+        let id = self.start_span(next_node_id, span_index, span_path);
         let mut node = Node::new(Role::TextRun);
         node.set_text_direction(if run.is_rtl() {
             TextDirection::RightToLeft
