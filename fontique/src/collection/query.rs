@@ -7,7 +7,7 @@ use crate::{Charmap, CharmapIndex, FontId, FontInfo, SourceKind, UnicodeRangeSet
 
 use super::super::{Collection, SourceCache, matching::match_fonts};
 
-use alloc::vec::Vec;
+use alloc::{boxed::Box, vec::Vec};
 use hashbrown::HashSet;
 use parlance::Script;
 use smallvec::SmallVec;
@@ -21,12 +21,18 @@ use super::{
 pub(super) struct QueryState {
     families: Vec<CachedFamily>,
     fallback_families: Vec<CachedFamily>,
+    /// Families that aren't currently queried, but were earlier in this query.
+    ///
+    /// Keeping these means switching back to them, for example when text alternates with emoji,
+    /// doesn't need to match and load their fonts again.
+    unused_families: Vec<CachedFamily>,
 }
 
 impl QueryState {
     fn clear(&mut self) {
         self.families.clear();
         self.fallback_families.clear();
+        self.unused_families.clear();
     }
 }
 
@@ -61,21 +67,26 @@ impl<'a> Query<'a> {
         I: IntoIterator,
         I::Item: Into<QueryFamily<'f>>,
     {
-        self.state.families.clear();
+        let QueryState {
+            families: active,
+            unused_families: unused,
+            ..
+        } = &mut *self.state;
+        unused.append(active);
         for family in families {
             let family = family.into();
             match family {
                 QueryFamily::Named(name) => {
                     if let Some(id) = self.collection.family_id(name) {
-                        self.state.families.push(CachedFamily::new(id));
+                        active.push(CachedFamily::reuse_or_new(unused, id));
                     }
                 }
                 QueryFamily::Id(id) => {
-                    self.state.families.push(CachedFamily::new(id));
+                    active.push(CachedFamily::reuse_or_new(unused, id));
                 }
                 QueryFamily::Generic(generic) => {
                     for id in self.collection.generic_families(generic) {
-                        self.state.families.push(CachedFamily::new(id));
+                        active.push(CachedFamily::reuse_or_new(unused, id));
                     }
                 }
             }
@@ -85,10 +96,16 @@ impl<'a> Query<'a> {
     /// Sets the primary attributes to match against.
     pub fn set_attributes(&mut self, attributes: Attributes) {
         if self.attributes != attributes {
-            for family in &mut self.state.families {
-                family.clear_fonts();
-            }
-            for family in &mut self.state.fallback_families {
+            let QueryState {
+                families,
+                fallback_families,
+                unused_families,
+            } = &mut *self.state;
+            for family in families
+                .iter_mut()
+                .chain(fallback_families)
+                .chain(unused_families)
+            {
                 family.clear_fonts();
             }
             self.attributes = attributes;
@@ -99,19 +116,24 @@ impl<'a> Query<'a> {
     pub fn set_fallbacks(&mut self, key: impl Into<FallbackKey>) {
         let key = key.into();
         if self.fallbacks != Some(key) {
-            self.state.fallback_families.clear();
-            self.state.fallback_families.extend(
+            let QueryState {
+                fallback_families: active,
+                unused_families: unused,
+                ..
+            } = &mut *self.state;
+            unused.append(active);
+            active.extend(
                 self.collection
                     .fallback_families(key)
-                    .map(CachedFamily::new),
+                    .map(|id| CachedFamily::reuse_or_new(unused, id)),
             );
             // HACK: always add a Han font to the fallback list to capture
             // punctuation in the common script
             // See <https://github.com/linebender/parley/issues/597>
-            self.state.fallback_families.extend(
+            active.extend(
                 self.collection
                     .fallback_families(FallbackKey::new(Script::from_bytes(*b"Hani"), None))
-                    .map(CachedFamily::new),
+                    .map(|id| CachedFamily::reuse_or_new(unused, id)),
             );
             self.fallbacks = Some(key);
         }
@@ -132,21 +154,16 @@ impl<'a> Query<'a> {
             .iter_mut()
             .chain(self.state.fallback_families.iter_mut())
         {
-            match &mut family.family {
-                Entry::Error => continue,
-                Entry::Ok(..) => {}
-                status @ Entry::Vacant => {
-                    if let Some(info) = self.collection.family(family.id) {
-                        *status = Entry::Ok(info);
-                    } else {
-                        *status = Entry::Error;
-                        continue;
-                    }
-                }
+            if let Entry::Vacant = family.loaded {
+                family.loaded = match self.collection.family(family.id) {
+                    Some(info) => Entry::Ok(Box::new(LoadedFamily::new(info))),
+                    None => Entry::Error,
+                };
             }
-            let Entry::Ok(family_info) = &family.family else {
+            let Entry::Ok(family) = &mut family.loaded else {
                 continue;
             };
+            let family_info = &family.info;
             let bucket = load_bucket(
                 family_info,
                 self.attributes,
@@ -471,24 +488,48 @@ fn load_font<'a>(
 #[derive(Clone)]
 struct CachedFamily {
     id: FamilyId,
-    family: Entry<FamilyInfo>,
-    best: Entry<SmallVec<[CachedQueryCandidate; 1]>>,
-    default: Entry<CachedQueryCandidate>,
+    /// Boxed so that moving families between the lists of [`QueryState`] is cheap.
+    loaded: Entry<Box<LoadedFamily>>,
 }
 
 impl CachedFamily {
     fn new(id: FamilyId) -> Self {
         Self {
             id,
-            family: Entry::Vacant,
-            best: Entry::Vacant,
-            default: Entry::Vacant,
+            loaded: Entry::Vacant,
+        }
+    }
+
+    /// Takes the family out of `unused` if it's there, or creates it otherwise.
+    fn reuse_or_new(unused: &mut Vec<Self>, id: FamilyId) -> Self {
+        match unused.iter().position(|family| family.id == id) {
+            Some(index) => unused.swap_remove(index),
+            None => Self::new(id),
         }
     }
 
     fn clear_fonts(&mut self) {
-        self.best = Entry::Vacant;
-        self.default = Entry::Vacant;
+        if let Entry::Ok(family) = &mut self.loaded {
+            family.best = Entry::Vacant;
+            family.default = Entry::Vacant;
+        }
+    }
+}
+
+#[derive(Clone)]
+struct LoadedFamily {
+    info: FamilyInfo,
+    best: Entry<SmallVec<[CachedQueryCandidate; 1]>>,
+    default: Entry<CachedQueryCandidate>,
+}
+
+impl LoadedFamily {
+    fn new(info: FamilyInfo) -> Self {
+        Self {
+            info,
+            best: Entry::Vacant,
+            default: Entry::Vacant,
+        }
     }
 }
 
@@ -674,6 +715,58 @@ mod tests {
             assert_eq!(yielded, [ids[2], default]);
             assert_eq!(other.unregister_font(ids[1]), unregistered);
         }
+    }
+
+    #[test]
+    fn switch_families() {
+        use crate::{Attributes, CollectionOptions, FontInfoOverride, FontWeight};
+
+        const ROBOTO: &[u8] =
+            include_bytes!("../../../parley_dev/assets/fonts/roboto_fonts/Roboto-Regular.ttf");
+
+        let mut collection = Collection::new(CollectionOptions {
+            shared: false,
+            system_fonts: false,
+        });
+        let roboto = Blob::from(ROBOTO.to_vec());
+        let [a, b] = ["A", "B"].map(|family_name| {
+            [FontWeight::NORMAL, FontWeight::BOLD].map(|weight| {
+                let info = FontInfoOverride {
+                    family_name: Some(family_name),
+                    weight: Some(weight),
+                    ..Default::default()
+                };
+                collection.register_fonts(roboto.clone(), Some(info))[0].1[0].id()
+            })
+        });
+        let bold = Attributes {
+            weight: FontWeight::BOLD,
+            ..Default::default()
+        };
+
+        let mut source_cache = SourceCache::default();
+        let mut query = collection.query(&mut source_cache);
+        let mut check = |families: &[&str], attributes, expected: &[_]| {
+            query.set_families(families.iter().copied());
+            query.set_attributes(attributes);
+            let mut yielded = Vec::new();
+            query.matches_with(|font| {
+                let QueryCandidate::Font(font) = font else {
+                    unreachable!()
+                };
+                yielded.push(font.id);
+                QueryStatus::Continue
+            });
+            assert_eq!(yielded, expected);
+        };
+        let regular = Attributes::default();
+        check(&["A"], regular, &[a[0]]);
+        check(&["B", "A"], regular, &[b[0], a[0]]);
+        check(&["A", "B", "A"], regular, &[a[0], b[0], a[0]]);
+        // Attributes also apply to families that weren't queried when the attributes were set.
+        check(&["B"], bold, &[b[1], b[0]]);
+        check(&["A"], bold, &[a[1], a[0]]);
+        check(&["B"], regular, &[b[0]]);
     }
 
     #[cfg(feature = "system")]
