@@ -13,7 +13,7 @@ use core::{
 };
 
 use crate::editing::{Cursor, Selection};
-use crate::layout::{Affinity, Alignment, AlignmentOptions, Layout};
+use crate::layout::{Affinity, Alignment, ParagraphLayoutOptions, ParagraphLayouts};
 use crate::style::Brush;
 use crate::{BaseDirection, BoundingBox, FontContext, LayoutContext, StyleProperty, StyleSet};
 
@@ -80,15 +80,15 @@ impl<'source> IntoIterator for SplitString<'source> {
 
 /// Basic plain text editor with a single style applied to the entire text.
 ///
-/// Internally, this is a wrapper around a string buffer and its corresponding [`Layout`],
-/// which is kept up-to-date as needed.
+/// Internally, this is a wrapper around a string buffer and its corresponding
+/// [`ParagraphLayouts`], which are kept up-to-date as needed.
 /// This layout is invalidated by a number.
 #[derive(Clone, Debug)]
 pub struct PlainEditor<T>
 where
     T: Brush + Clone + Debug + PartialEq + Default,
 {
-    layout: Layout<T>,
+    layout: ParagraphLayouts<T>,
     buffer: String,
     default_style: StyleSet<T>,
     selection: Selection,
@@ -107,9 +107,6 @@ where
     // Not all operations on `PlainEditor` need to operate on a
     // clean layout, and not all operations trigger a layout.
     layout_dirty: bool,
-    // TODO: We could avoid redoing the full text analysis if only
-    // dimensions or alignment were changed.
-    // linebreak_dirty: bool,
     alignment: Alignment,
     base_direction: BaseDirection,
     generation: Generation,
@@ -124,7 +121,7 @@ where
         Self {
             default_style: StyleSet::new(font_size),
             buffer: String::default(),
-            layout: Layout::default(),
+            layout: ParagraphLayouts::default(),
             selection: Selection::default(),
             compose: None,
             show_cursor: true,
@@ -185,9 +182,7 @@ where
         if range.is_empty() || !self.editor.buffer.is_char_boundary(range.start) {
             return;
         }
-        self.editor.buffer.replace_range(range.clone(), "");
-        self.editor
-            .update_compose_for_replaced_range(range.clone(), 0);
+        self.editor.replace_range(range.clone(), "");
         self.update_layout();
         let old_anchor = old_selection.anchor();
         let old_focus = old_selection.focus();
@@ -227,8 +222,7 @@ where
         if range.is_empty() || !self.editor.buffer.is_char_boundary(range.end) {
             return;
         }
-        self.editor.buffer.replace_range(range.clone(), "");
-        self.editor.update_compose_for_replaced_range(range, 0);
+        self.editor.replace_range(range, "");
         self.update_layout();
     }
 
@@ -240,13 +234,12 @@ where
                 .editor
                 .selection
                 .focus()
-                .logical_clusters(&self.editor.layout)[1]
+                .logical_cluster_refs((&self.editor.layout).into())[1]
                 .as_ref()
                 .map(|cluster| cluster.text_range())
                 .and_then(|range| (!range.is_empty()).then_some(range))
             {
-                self.editor.buffer.replace_range(range.clone(), "");
-                self.editor.update_compose_for_replaced_range(range, 0);
+                self.editor.replace_range(range, "");
                 self.update_layout();
             }
         } else {
@@ -261,8 +254,7 @@ where
             let start = focus.index();
             let end = focus.next_logical_word(&self.editor.layout).index();
             if self.editor.buffer.get(start..end).is_some() {
-                self.editor.buffer.replace_range(start..end, "");
-                self.editor.update_compose_for_replaced_range(start..end, 0);
+                self.editor.replace_range(start..end, "");
                 self.update_layout();
                 self.editor.set_selection(
                     Cursor::from_byte_index(&self.editor.layout, start, Affinity::Downstream)
@@ -282,7 +274,7 @@ where
                 .editor
                 .selection
                 .focus()
-                .logical_clusters(&self.editor.layout)[0]
+                .logical_cluster_refs((&self.editor.layout).into())[0]
             {
                 let range = cluster.text_range();
                 let end = range.end;
@@ -301,8 +293,7 @@ where
                     };
                     start
                 };
-                self.editor.buffer.replace_range(start..end, "");
-                self.editor.update_compose_for_replaced_range(start..end, 0);
+                self.editor.replace_range(start..end, "");
                 self.update_layout();
                 self.editor.set_selection(
                     Cursor::from_byte_index(&self.editor.layout, start, Affinity::Downstream)
@@ -321,8 +312,7 @@ where
             let end = focus.index();
             let start = focus.previous_logical_word(&self.editor.layout).index();
             if self.editor.buffer.get(start..end).is_some() {
-                self.editor.buffer.replace_range(start..end, "");
-                self.editor.update_compose_for_replaced_range(start..end, 0);
+                self.editor.replace_range(start..end, "");
                 self.update_layout();
                 self.editor.set_selection(
                     Cursor::from_byte_index(&self.editor.layout, start, Affinity::Downstream)
@@ -351,24 +341,14 @@ where
         debug_assert!(!text.is_empty());
         debug_assert!(cursor.map(|cursor| cursor.1 <= text.len()).unwrap_or(true));
 
-        let start = if let Some(preedit_range) = &self.editor.compose {
-            self.editor
-                .buffer
-                .replace_range(preedit_range.clone(), text);
-            preedit_range.start
-        } else {
-            if self.editor.selection.is_collapsed() {
-                self.editor
-                    .buffer
-                    .insert_str(self.editor.selection.text_range().start, text);
-            } else {
-                self.editor
-                    .buffer
-                    .replace_range(self.editor.selection.text_range(), text);
-            }
-            self.editor.selection.text_range().start
-        };
-        self.editor.compose = Some(start..start + text.len());
+        let range = self
+            .editor
+            .compose
+            .clone()
+            .unwrap_or_else(|| self.editor.selection.text_range());
+        let start = range.start;
+        self.editor.replace_range(range, text);
+        self.editor.set_compose(Some(start..start + text.len()));
         self.editor.show_cursor = cursor.is_some();
         self.update_layout();
 
@@ -388,7 +368,7 @@ where
     /// No-op if either index is not a char boundary.
     pub fn set_compose_byte_range(&mut self, start: usize, end: usize) {
         if self.editor.buffer.is_char_boundary(start) && self.editor.buffer.is_char_boundary(end) {
-            self.editor.compose = Some(start..end);
+            self.editor.set_compose(Some(start..end));
             self.update_layout();
         }
     }
@@ -398,8 +378,9 @@ where
     /// This removes the IME preedit text, shows the cursor if it was hidden,
     /// and moves the cursor to the start of the former preedit region.
     pub fn clear_compose(&mut self) {
-        if let Some(preedit_range) = self.editor.compose.take() {
-            self.editor.buffer.replace_range(preedit_range.clone(), "");
+        if let Some(preedit_range) = self.editor.compose.clone() {
+            self.editor.replace_range(preedit_range.clone(), "");
+            self.editor.set_compose(None);
             self.editor.show_cursor = true;
             self.update_layout();
 
@@ -413,7 +394,8 @@ where
     /// This doesn't change the selection, but shows the cursor if
     /// it was hidden.
     pub fn finish_compose(&mut self) {
-        if self.editor.compose.take().is_some() {
+        if self.editor.is_composing() {
+            self.editor.set_compose(None);
             self.editor.show_cursor = true;
             self.update_layout();
         }
@@ -737,7 +719,7 @@ where
 
     // --- MARK: Rendering ---
     /// Get the up-to-date layout for this driver.
-    pub fn layout(&mut self) -> &Layout<T> {
+    pub fn layout(&mut self) -> &ParagraphLayouts<T> {
         self.editor.layout(self.font_cx, self.layout_cx)
     }
 
@@ -926,6 +908,15 @@ where
     ///
     /// The selection keeps its byte offsets, clamped to the new text.
     pub fn set_text(&mut self, is: &str) {
+        self.set_compose(None);
+        let unchanged_start = common_len(self.buffer.bytes(), is.bytes());
+        let max_unchanged_end = self.buffer.len().min(is.len()) - unchanged_start;
+        let unchanged_end =
+            common_len(self.buffer.bytes().rev(), is.bytes().rev()).min(max_unchanged_end);
+        self.layout.text_replaced(
+            unchanged_start..self.buffer.len() - unchanged_end,
+            is.len() - unchanged_start - unchanged_end,
+        );
         self.buffer.clear();
         self.buffer.push_str(is);
         let clamp = |cursor: Cursor| {
@@ -940,7 +931,6 @@ where
             clamp(self.selection.focus()),
         );
         self.layout_dirty = true;
-        self.compose = None;
     }
 
     /// Set the width of the layout.
@@ -1009,6 +999,7 @@ where
 
     /// Modify the styles provided for this editor.
     pub fn edit_styles(&mut self) -> &mut StyleSet<T> {
+        self.layout.invalidate_all();
         self.layout_dirty = true;
         &mut self.default_style
     }
@@ -1032,7 +1023,7 @@ where
         &mut self,
         font_cx: &mut FontContext,
         layout_cx: &mut LayoutContext<T>,
-    ) -> &Layout<T> {
+    ) -> &ParagraphLayouts<T> {
         self.refresh_layout(font_cx, layout_cx);
         &self.layout
     }
@@ -1045,7 +1036,7 @@ where
     /// to ensure that the layout is up-to-date.
     ///
     /// The [`layout`](Self::layout) method should generally be preferred.
-    pub fn try_layout(&self) -> Option<&Layout<T>> {
+    pub fn try_layout(&self) -> Option<&ParagraphLayouts<T>> {
         if self.layout_dirty {
             None
         } else {
@@ -1072,6 +1063,31 @@ where
             Cursor::from_byte_index(&self.layout, self.buffer.len(), Affinity::Upstream)
         } else {
             Cursor::from_byte_index(&self.layout, index, Affinity::Downstream)
+        }
+    }
+
+    /// Replace a range of the buffer.
+    fn replace_range(&mut self, range: Range<usize>, text: &str) {
+        self.invalidate_compose();
+        self.buffer.replace_range(range.clone(), text);
+        self.layout.text_replaced(range.clone(), text.len());
+        self.update_compose_for_replaced_range(range, text.len());
+        self.layout_dirty = true;
+    }
+
+    fn set_compose(&mut self, compose: Option<Range<usize>>) {
+        self.invalidate_compose();
+        self.compose = compose;
+        self.invalidate_compose();
+        self.layout_dirty = true;
+    }
+
+    /// Lay out the text of the preedit region again, because it may no longer be underlined.
+    fn invalidate_compose(&mut self) {
+        if let Some(compose) = &self.compose
+            && !compose.is_empty()
+        {
+            self.layout.invalidate(compose.clone());
         }
     }
 
@@ -1112,13 +1128,7 @@ where
     ) {
         let range = self.selection.text_range();
         let start = range.start;
-        if self.selection.is_collapsed() {
-            self.buffer.insert_str(start, s);
-        } else {
-            self.buffer.replace_range(range.clone(), s);
-        }
-        self.update_compose_for_replaced_range(range, s.len());
-
+        self.replace_range(range, s);
         self.update_layout(font_cx, layout_cx);
         let new_index = start.saturating_add(s.len());
         let affinity = if s.ends_with(['\n', '\r', '\u{2028}', '\u{2029}']) {
@@ -1143,7 +1153,7 @@ where
             use std::{eprint, eprintln};
 
             let focus = new_sel.focus();
-            let cluster = focus.logical_clusters(&self.layout);
+            let cluster = focus.logical_cluster_refs((&self.layout).into());
             let dbg = (
                 cluster[0].as_ref().map(|c| &self.buffer[c.text_range()]),
                 focus.index(),
@@ -1151,7 +1161,7 @@ where
                 cluster[1].as_ref().map(|c| &self.buffer[c.text_range()]),
             );
             eprint!("{dbg:?}");
-            let cluster = focus.visual_clusters(&self.layout);
+            let cluster = focus.visual_cluster_refs((&self.layout).into());
             let dbg = (
                 cluster[0].as_ref().map(|c| &self.buffer[c.text_range()]),
                 cluster[0]
@@ -1172,21 +1182,42 @@ where
     }
     /// Update the layout.
     fn update_layout(&mut self, font_cx: &mut FontContext, layout_cx: &mut LayoutContext<T>) {
-        let mut builder =
-            layout_cx.ranged_builder(font_cx, &self.buffer, self.scale, self.quantize);
-        builder.set_base_direction(self.base_direction);
-        for prop in self.default_style.inner().values() {
-            builder.push_default(prop.to_owned());
-        }
-        if let Some(preedit_range) = &self.compose {
-            builder.push(StyleProperty::Underline(true), preedit_range.clone());
-        }
-        builder.build_into(&mut self.layout, &self.buffer);
-        self.layout
-            .set_alignment(self.alignment, AlignmentOptions::default());
-        self.layout.break_all_lines(self.width);
+        let options = ParagraphLayoutOptions {
+            scale: self.scale,
+            quantize: self.quantize,
+            base_direction: self.base_direction,
+            max_advance: self.width,
+            alignment: self.alignment,
+            ..Default::default()
+        };
+        self.layout.update(
+            font_cx,
+            layout_cx,
+            &self.buffer,
+            &options,
+            |builder, paragraph| {
+                for prop in self.default_style.inner().values() {
+                    builder.push_default(prop.to_owned());
+                }
+                if let Some(preedit) = &self.compose {
+                    let start = preedit.start.max(paragraph.start);
+                    let end = preedit.end.min(paragraph.end);
+                    if start < end {
+                        builder.push(
+                            StyleProperty::Underline(true),
+                            start - paragraph.start..end - paragraph.start,
+                        );
+                    }
+                }
+            },
+        );
         self.selection = self.selection.refresh(&self.layout);
         self.layout_dirty = false;
         self.generation.nudge();
     }
+}
+
+/// The number of bytes at the start of `a` and `b` that are the same.
+fn common_len(a: impl Iterator<Item = u8>, b: impl Iterator<Item = u8>) -> usize {
+    a.zip(b).take_while(|(a, b)| a == b).count()
 }

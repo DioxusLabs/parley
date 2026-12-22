@@ -4,8 +4,8 @@
 //! `PlainEditor` tests.
 
 use crate::test_name;
-use crate::util::TestEnv;
-use parley::Affinity;
+use crate::util::{ColorBrush, TestEnv};
+use parley::{Affinity, PlainEditor};
 
 // TODO - Use CursorTest API for these tests
 
@@ -136,4 +136,38 @@ fn editor_set_text_clamps_selection_to_char_boundary() {
     editor.set_text("é");
     env.driver(&mut editor).insert_or_replace_selection("x");
     assert_eq!(editor.text(), "xé");
+}
+
+#[test]
+fn editor_only_underlines_preedit() {
+    let mut env = TestEnv::new(test_name!(), None);
+    let mut editor = env.editor("ab\ncd\nef");
+    let underlined = |editor: &PlainEditor<ColorBrush>| {
+        let mut ranges = Vec::new();
+        for paragraph in editor.try_layout().unwrap().paragraphs() {
+            let start = paragraph.text_range().start;
+            for run in paragraph.layout().lines().flat_map(|line| line.runs()) {
+                for cluster in run.clusters() {
+                    if cluster.style().underline.is_some() {
+                        ranges.push(start + cluster.text_range().start);
+                    }
+                }
+            }
+        }
+        ranges
+    };
+
+    env.driver(&mut editor).move_to_byte(4);
+    env.driver(&mut editor).set_compose("xy", Some((2, 2)));
+    assert_eq!(underlined(&editor), [4, 5]);
+    // The preedit region moves to other paragraphs without the text changing.
+    env.driver(&mut editor).set_compose_byte_range(1, 4);
+    assert_eq!(underlined(&editor), [1, 2, 3]);
+    env.driver(&mut editor).finish_compose();
+    assert_eq!(underlined(&editor), []);
+    env.driver(&mut editor).set_compose("z", None);
+    assert_eq!(underlined(&editor), [6]);
+    env.driver(&mut editor).clear_compose();
+    assert_eq!(underlined(&editor), []);
+    assert_eq!(editor.raw_text(), "ab\ncxyd\nef");
 }

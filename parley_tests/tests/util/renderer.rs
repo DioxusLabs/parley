@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 
-use parley::{BoundingBox, GlyphRun, Layout, PositionedLayoutItem};
+use parley::{BoundingBox, GlyphRun, Layout, Line, ParagraphLayouts, PositionedLayoutItem};
 use peniko::{
     Color,
     kurbo::{self, Affine, BezPath, Rect, Stroke},
@@ -77,38 +77,72 @@ fn draw_line<T: Into<f64>>(renderer: &mut RenderContext, x1: T, y1: T, x2: T, y2
     renderer.stroke_path(&path);
 }
 
+/// What to draw with [`draw_layout`].
+pub(crate) struct DrawnLayout<'a> {
+    max_advance: f32,
+    width: f32,
+    full_width: f32,
+    height: f32,
+    lines: Vec<Line<'a, ColorBrush>>,
+}
+
+impl<'a> From<&'a Layout<ColorBrush>> for DrawnLayout<'a> {
+    fn from(layout: &'a Layout<ColorBrush>) -> Self {
+        Self {
+            max_advance: layout.layout_max_advance(),
+            width: layout.width(),
+            full_width: layout.full_width(),
+            height: layout.height(),
+            lines: layout.lines().collect(),
+        }
+    }
+}
+
+impl<'a> From<&'a ParagraphLayouts<ColorBrush>> for DrawnLayout<'a> {
+    fn from(layouts: &'a ParagraphLayouts<ColorBrush>) -> Self {
+        Self {
+            max_advance: layouts.paragraphs()[0].layout().layout_max_advance(),
+            width: layouts.width(),
+            full_width: layouts.full_width(),
+            height: layouts.height(),
+            lines: layouts.lines().collect(),
+        }
+    }
+}
+
 /// Render the layout to a [`Pixmap`].
 ///
 /// If given [`RenderingConfig::size`] is not specified, [`Layout::width`] and [`Layout::height`]
 /// are used.
-pub(crate) fn draw_layout(
+pub(crate) fn draw_layout<'a>(
     config: &RenderingConfig,
-    layout: &Layout<ColorBrush>,
+    layout: impl Into<DrawnLayout<'a>>,
     cursor_rect: Option<BoundingBox>,
     selection_rects: &[(BoundingBox, usize)],
 ) -> Renderer {
+    let layout = layout.into();
     let scale = config.scale;
     let padding = 20;
     let base_width = config
         .size
         .map(|size| size.width as f32)
         .unwrap_or_else(|| {
-            if layout.layout_max_advance() >= f32::MAX {
-                layout.full_width()
+            if layout.max_advance >= f32::MAX {
+                layout.full_width
             } else {
-                layout.layout_max_advance()
+                layout.max_advance
             }
         })
         .ceil() as u16;
     let base_height = config
         .size
         .map(|size| size.height as f32)
-        .unwrap_or(layout.height())
+        .unwrap_or(layout.height)
         .ceil() as u16;
 
     // Scale dimensions
     let width = ((base_width as f64) * scale).ceil() as u16;
-    let img_width = width.max(layout.width().ceil() as u16);
+    let img_width = width.max(layout.width.ceil() as u16);
     let height = ((base_height as f64) * scale).ceil() as u16;
     let scaled_padding = ((padding as f64) * scale).ceil() as u16;
     let padded_width = img_width + scaled_padding * 2;
@@ -163,7 +197,7 @@ pub(crate) fn draw_layout(
     }
 
     // Render each glyph run
-    for line in layout.lines() {
+    for line in layout.lines {
         for item in line.items() {
             match item {
                 PositionedLayoutItem::GlyphRun(glyph_run) => {

@@ -18,7 +18,8 @@ use peniko::{Color, kurbo::Size};
 use vello_cpu::Pixmap;
 
 use super::renderer::{
-    ColorBrush, RenderingConfig, draw_layout, draw_layout_with_clusters, render_to_pixmap,
+    ColorBrush, DrawnLayout, RenderingConfig, draw_layout, draw_layout_with_clusters,
+    render_to_pixmap,
 };
 
 fn current_imgs_dir() -> PathBuf {
@@ -296,9 +297,9 @@ impl TestEnv {
         self.render_and_check_snapshot(layout, None, &[]);
     }
 
-    pub(crate) fn render_and_check_snapshot(
+    pub(crate) fn render_and_check_snapshot<'a>(
         &mut self,
-        layout: &Layout<ColorBrush>,
+        layout: impl Into<DrawnLayout<'a>>,
         cursor_rect: Option<BoundingBox>,
         selection_rects: &[(BoundingBox, usize)],
     ) {
