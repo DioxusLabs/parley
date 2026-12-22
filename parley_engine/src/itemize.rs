@@ -40,8 +40,10 @@ pub struct Segment {
     /// [`Script::COMMON`], [`Script::UNKNOWN`] or [`Script::INHERITED`]) get their script from
     /// surrounding context. Currently, these just inherit the script of the preceding characters.
     /// Leading characters without a particular script inherit the script of the first character
-    /// *with* a particular script. These heuristics may change in the future. For more, see UAX 24
-    /// (<https://www.unicode.org/reports/tr24/>) Section 5.
+    /// *with* a particular script. Where the bidi level changes, characters without a particular
+    /// script prefer the script of the first character *with* a particular script at the new level,
+    /// as they can't be shaped together with the preceding characters. These heuristics may change
+    /// in the future. For more, see UAX 24 (<https://www.unicode.org/reports/tr24/>) Section 5.
     pub script: Script,
 }
 
@@ -67,6 +69,8 @@ pub(crate) struct Itemizer<'a> {
     current_char_offset: usize,
     /// The running script of the last-processed item.
     current_script: IcuScript,
+    /// The bidi level of the last-processed item.
+    current_bidi_level: BidiLevel,
 }
 
 impl Analysis {
@@ -109,6 +113,11 @@ impl Analysis {
 
             current_char_offset: 0,
             current_script: first_real_script,
+            current_bidi_level: self
+                .bidi_levels()
+                .first()
+                .copied()
+                .unwrap_or(self.paragraph_level()),
         }
     }
 }
@@ -152,11 +161,18 @@ impl Itemizer<'_> {
                 // both be marked as being `Latin`). At that point, `Itemizer` would probably like
                 // to have reusable scratch for the bracket stack.
                 script = self.current_script;
+
+                // The preceding character is never shaped together with this one if the bidi level
+                // changed, so prefer the script of the text this character is shaped with.
+                if item_char_len == 0 && bidi_level != self.current_bidi_level {
+                    script = self.next_real_script_at_level(bidi_level).unwrap_or(script);
+                }
             }
 
             // First iteration of the loop, initialize item properties.
             if item_char_len == 0 {
                 item_bidi_level = bidi_level;
+                self.current_bidi_level = bidi_level;
                 self.current_script = script;
             }
 
@@ -192,6 +208,16 @@ impl Itemizer<'_> {
             script: icu_script_to_parlance_script(self.current_script),
             bidi_level: item_bidi_level,
         })
+    }
+
+    /// The first real script in the upcoming run of characters at `bidi_level`, if any.
+    fn next_real_script_at_level(&self, bidi_level: BidiLevel) -> Option<IcuScript> {
+        self.char_info
+            .iter()
+            .zip(self.bidi_levels)
+            .take_while(|&(_, &level)| level == bidi_level)
+            .map(|(info, _)| info.script)
+            .find(|&script| real_script(script))
     }
 }
 
@@ -281,6 +307,18 @@ mod tests {
         assert_eq!(items[0].range.char_range, (0..3).into());
         assert_eq!(items[1].range.byte_range, (3..6).into());
         assert_eq!(items[1].range.char_range, (3..6).into());
+    }
+
+    #[test]
+    fn tatweel_after_latin_joins_following_arabic() {
+        // Tatweel (U+0640) is `Common`, but starts a new bidi level run here.
+        let text = "star\u{0640}\u{0648}\u{0645}";
+        let items = items(text);
+        assert_eq!(items.len(), 2);
+        assert_eq!(&text[items[0].range.byte_range], "star");
+        assert_eq!(items[0].script, LATN);
+        assert_eq!(&text[items[1].range.byte_range], "\u{0640}\u{0648}\u{0645}");
+        assert_eq!(items[1].script, ARAB);
     }
 
     #[test]
