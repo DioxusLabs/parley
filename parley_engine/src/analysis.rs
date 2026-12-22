@@ -13,7 +13,7 @@ use icu_segmenter::provider::{SegmenterDictionaryAutoV2, SegmenterDictionaryExte
 
 use icu_locale_core::{LanguageIdentifier, langid};
 use icu_properties::props::{BidiMirroringGlyph, GeneralCategory, GraphemeClusterBreak, Script};
-use icu_properties::{CodePointMapData, CodePointMapDataBorrowed};
+use icu_properties::{CodePointMapData, CodePointMapDataBorrowed, PropertyParser};
 use icu_segmenter::options::{
     LineBreakOptions, LineBreakStrictness, LineBreakWordOption, WordBreakInvariantOptions,
 };
@@ -26,6 +26,7 @@ use parley_data::{Properties, TextSpacingTrimClass};
 
 use crate::bidi;
 use crate::break_overrides::LineBreakContext;
+use crate::itemize::{icu_script_to_parlance_script, real_script};
 use crate::{AnalysisOptions, Analyzer, LineBreakConfig};
 
 /// The result of [`Analyzer::analyze`].
@@ -41,6 +42,9 @@ pub struct Analysis {
 
     /// The base bidi level of the paragraph of text.
     pub(crate) paragraph_level: BidiLevel,
+
+    /// See [`Self::set_leading_script`].
+    pub(crate) leading_script: Option<Script>,
 }
 
 impl Analysis {
@@ -57,6 +61,7 @@ impl Analysis {
         self.info.clear();
         self.levels.clear();
         self.paragraph_level = BidiLevel::new(0);
+        self.leading_script = None;
     }
 
     /// The per-character info in source order.
@@ -78,6 +83,35 @@ impl Analysis {
     pub fn paragraph_level(&self) -> BidiLevel {
         self.paragraph_level
     }
+
+    /// Set the script of leading characters that don't have a script of their own.
+    ///
+    /// By default those get the script of the first character that does have one (see
+    /// [`Segment::script`](crate::itemize::Segment::script)). If the analyzed text is an excerpt of
+    /// a larger text, set this to the script the text before the excerpt ends with, to get the same
+    /// segments as for the larger text.
+    ///
+    /// This is reset by [`Analyzer::analyze`].
+    pub fn set_leading_script(&mut self, script: parlance::Script) {
+        self.leading_script = PropertyParser::<Script>::new()
+            .get_strict(core::str::from_utf8(&script.to_bytes()).unwrap_or_default());
+    }
+}
+
+/// The script of `ch`, or `None` if it gets its script from the surrounding text.
+///
+/// See [`Segment::script`](crate::itemize::Segment::script).
+pub fn char_script(ch: char) -> Option<parlance::Script> {
+    let script = Properties::get(ch).script();
+    real_script(script).then(|| icu_script_to_parlance_script(script))
+}
+
+/// The base bidi level given by the first strongly directional character in `text`, if any.
+///
+/// This is the level [`Analyzer::analyze`] uses for [`BaseDirection::Auto`]. If there is no such
+/// character, it uses level 0.
+pub fn first_strong_level(text: &str) -> Option<BidiLevel> {
+    bidi::first_strong_level(text.chars().map(|ch| Properties::get(ch).bidi_class()))
 }
 
 // TODO: Properly document this crate's features, and point to this doc in the doc of [`complex-scripts`].

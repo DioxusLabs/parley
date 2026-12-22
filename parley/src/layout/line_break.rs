@@ -12,7 +12,7 @@ use parlance::BidiLevel;
 
 use crate::inline_box::{LayoutInlineBox, inline_object_box_index};
 use crate::layout::Style;
-use crate::layout::data::{AlignedSubtreeOffset, run_box_metrics};
+use crate::layout::data::{AlignedSubtreeOffset, LineBlockExtents, run_box_metrics};
 use crate::layout::spacing::{EffectiveSpacing, Justification, Spacing, is_word_separator};
 use crate::layout::style_metrics::{BoxMetrics, StyleMetrics, inline_box_placement};
 use crate::layout::whitespace::{atom_hanging_advance, whitespace_hangs};
@@ -1800,26 +1800,13 @@ impl<'a, B: Brush> BreakLines<'a, B> {
             );
         }
 
-        let top = if quantize {
-            self.state.line_y.round() as f32
-        } else {
-            self.state.line_y as f32
+        line.block_extents = LineBlockExtents {
+            over: line_box_extents.over,
+            under: line_box_extents.under,
+            content_over: content_box_extents.over,
+            content_under: content_box_extents.under,
         };
-        line.metrics.baseline = top + line_box_extents.over;
-        line.metrics.block_min_coord = top;
-        line.metrics.block_max_coord = if quantize {
-            // TODO: perhaps this should be something like the following, to ensure quantized line
-            // boxes tile exactly without gaps or overlap. However, that would cause some
-            // line height asserts to fail in the tests.
-            // ```
-            // (self.state.line_y as f32 + self.state.line.box_metrics.line_height()).round()
-            // ```
-            (line.metrics.baseline + line_box_extents.under).round()
-        } else {
-            line.metrics.baseline + line_box_extents.under
-        };
-        line.metrics.content_block_min_coord = line.metrics.baseline - content_box_extents.over;
-        line.metrics.content_block_max_coord = line.metrics.baseline + content_box_extents.under;
+        line.set_block_position(self.state.line_y, quantize);
 
         line.metrics.inline_min_coord = self.state.line_x;
         line.metrics.inline_max_coord = self.state.line_x + self.state.line_max_advance;
@@ -2085,6 +2072,7 @@ fn commit_line<B: Brush>(
             ..Justification::NONE
         },
         has_spacing,
+        block_extents: LineBlockExtents::default(),
         metrics: LineMetrics {
             indent: line_indent,
             advance: advance_metric,

@@ -152,7 +152,9 @@ pub use linebender_resource_handle::FontData;
 pub use parlance::{BaseDirection, NormalizedCoord, Synthesis};
 pub use parley_data::TextSpacingTrimClass;
 
-pub use analysis::{Analysis, AnalysisDataSources, CharInfo, DictionaryProvider};
+pub use analysis::{
+    Analysis, AnalysisDataSources, CharInfo, DictionaryProvider, char_script, first_strong_level,
+};
 pub use analyzer::{AnalysisOptions, Analyzer, InlineObject, LineBreakConfig};
 pub use glyph::Glyph;
 pub use shape::atom::{Atom, Atoms, Grapheme, Graphemes, ShapedClusterGlyphs, ShapedSlice};

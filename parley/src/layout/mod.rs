@@ -18,6 +18,8 @@ mod whitespace;
     reason = "Private inner module for code organisation"
 )]
 mod layout;
+mod layout_ref;
+mod paragraphs;
 
 pub use parley_engine::{FontMetrics, Glyph};
 
@@ -27,11 +29,14 @@ pub use alignment::{Alignment, AlignmentOptions};
 pub use cluster::{Affinity, Cluster, ClusterPath, ClusterSide};
 pub use data::BreakReason;
 pub use layout::Layout;
+pub use layout_ref::LayoutRef;
 pub use line::{GlyphRun, Line, LineMetrics, PositionedInlineBox, PositionedLayoutItem};
 pub use line_break::{BreakLines, BreakerState, FloatedBoxData, LineBreakData, YieldData};
+pub use paragraphs::{ParagraphLayout, ParagraphLayoutOptions, ParagraphLayouts};
 pub use run::Run;
 
 pub(crate) use data::{LayoutData, LineData, LineItemData};
+pub(crate) use layout_ref::{ClusterRef, LineRef};
 pub(crate) use spacing::Spacing;
 
 // TODO - Deprecation not yet active to ease internal code migration.

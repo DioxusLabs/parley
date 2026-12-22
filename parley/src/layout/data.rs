@@ -12,6 +12,10 @@ use crate::style::Brush;
 use crate::{IndentOptions, LineHeight, OverflowWrap, TextWrapMode, WhiteSpaceCollapse};
 use core::range::Range;
 
+#[cfg(feature = "libm")]
+#[allow(unused_imports)]
+use core_maths::CoreFloat;
+
 use alloc::string::String;
 use alloc::vec::Vec;
 use parlance::BidiLevel;
@@ -82,6 +86,8 @@ pub(crate) struct LineData {
     pub(crate) item_range: Range<usize>,
     /// Metrics for the line.
     pub(crate) metrics: LineMetrics,
+    /// The line's block-axis extents, from which its position in [`Self::metrics`] is derived.
+    pub(crate) block_extents: LineBlockExtents,
     /// The cause of the line break.
     pub(crate) break_reason: BreakReason,
     /// Maximum advance for the line.
@@ -111,7 +117,42 @@ pub(crate) struct AlignedSubtreeOffset {
     pub(crate) baseline_offset: f32,
 }
 
+/// Distances from a line's baseline to its block-axis edges.
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+pub(crate) struct LineBlockExtents {
+    pub(crate) over: f32,
+    pub(crate) under: f32,
+    pub(crate) content_over: f32,
+    pub(crate) content_under: f32,
+}
+
 impl LineData {
+    /// Place the line such that its line box starts at block-axis coordinate `line_y`.
+    pub(crate) fn set_block_position(&mut self, line_y: f64, quantize: bool) {
+        let extents = self.block_extents;
+        let metrics = &mut self.metrics;
+        let top = if quantize {
+            line_y.round() as f32
+        } else {
+            line_y as f32
+        };
+        metrics.baseline = top + extents.over;
+        metrics.block_min_coord = top;
+        metrics.block_max_coord = if quantize {
+            // TODO: perhaps this should be something like the following, to ensure quantized line
+            // boxes tile exactly without gaps or overlap. However, that would cause some
+            // line height asserts to fail in the tests.
+            // ```
+            // (line_y as f32 + metrics.line_height).round()
+            // ```
+            (metrics.baseline + extents.under).round()
+        } else {
+            metrics.baseline + extents.under
+        };
+        metrics.content_block_min_coord = metrics.baseline - extents.content_over;
+        metrics.content_block_max_coord = metrics.baseline + extents.content_under;
+    }
+
     /// Offset from the line's baseline to the baseline of the aligned subtree rooted at style
     /// `root` (positive upwards). `offsets` is [`LayoutData::aligned_subtree_offsets`].
     pub(crate) fn aligned_subtree_offset(
@@ -441,6 +482,38 @@ impl<B: Brush> LayoutData<B> {
         };
 
         self.runs.push(run);
+    }
+
+    /// Remove the empty line that follows a newline at the end of the text.
+    pub(crate) fn remove_line_after_final_newline(&mut self) {
+        let Some(line) = self
+            .lines
+            .pop_if(|line| line.text_range.is_empty() && line.text_range.start > 0)
+        else {
+            return;
+        };
+        self.line_items.truncate(line.item_range.start);
+        self.height = self
+            .lines
+            .iter()
+            .map(|line| f64::from(line.metrics.line_height))
+            .sum::<f64>() as f32;
+    }
+
+    /// Place the first line at block-axis coordinate `line_y`, and all others after it.
+    pub(crate) fn set_block_start(&mut self, mut line_y: f64) {
+        for line in &mut self.lines {
+            line.set_block_position(line_y, self.quantize);
+            line_y += f64::from(line.metrics.line_height);
+        }
+    }
+
+    /// Align the lines within a container that is `width` wide.
+    pub(crate) fn align_within(&mut self, width: f32) {
+        for line in &mut self.lines {
+            line.metrics.inline_max_coord = width;
+        }
+        super::alignment::align(self);
     }
 
     /// Calculates the min- and max-content widths of the layout.

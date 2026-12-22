@@ -31,6 +31,30 @@ impl core::fmt::Debug for BidiResolver {
     }
 }
 
+/// The base level given by the first strong character of text whose characters have bidi classes
+/// `types`, following [P2 and P3][p2], but searching across paragraph separators.
+///
+/// [p2]: https://www.unicode.org/reports/tr9/#P2
+pub(crate) fn first_strong_level(types: impl IntoIterator<Item = BidiClass>) -> Option<BidiLevel> {
+    let mut isolates = 0;
+    for ty in types {
+        match ty {
+            BidiClass::RightToLeftIsolate
+            | BidiClass::LeftToRightIsolate
+            | BidiClass::FirstStrongIsolate => isolates += 1,
+            BidiClass::PopDirectionalIsolate if isolates > 0 => isolates -= 1,
+            BidiClass::ParagraphSeparator => isolates = 0,
+            BidiClass::LeftToRight | BidiClass::RightToLeft | BidiClass::ArabicLetter
+                if isolates == 0 =>
+            {
+                return Some(BidiLevel::new(u8::from(ty != BidiClass::LeftToRight)));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 impl BidiResolver {
     /// Returns the base level of the text.
     pub(crate) fn base_level(&self) -> BidiLevel {
@@ -68,7 +92,9 @@ impl BidiResolver {
             len += 1;
         }
         self.base_level = match base_direction {
-            BaseDirection::Auto => Self::default_level(&self.initial_types),
+            BaseDirection::Auto => {
+                first_strong_level(self.initial_types.iter().copied()).unwrap_or(BidiLevel::new(0))
+            }
             BaseDirection::Ltr => BidiLevel::new(0),
             BaseDirection::Rtl => BidiLevel::new(1),
         };
@@ -153,31 +179,6 @@ impl BidiResolver {
                 break;
             }
         }
-    }
-
-    fn default_level(types: &[BidiClass]) -> BidiLevel {
-        let mut isolates = 0;
-        for ty in types {
-            let ty = *ty;
-            match ty {
-                BidiClass::RightToLeftIsolate
-                | BidiClass::LeftToRightIsolate
-                | BidiClass::FirstStrongIsolate => isolates += 1,
-                BidiClass::PopDirectionalIsolate if isolates > 0 => isolates -= 1,
-                BidiClass::ParagraphSeparator => isolates = 0,
-                BidiClass::LeftToRight | BidiClass::RightToLeft | BidiClass::ArabicLetter
-                    if isolates == 0 =>
-                {
-                    return if ty == BidiClass::LeftToRight {
-                        BidiLevel::new(0)
-                    } else {
-                        BidiLevel::new(1)
-                    };
-                }
-                _ => {}
-            }
-        }
-        BidiLevel::new(0)
     }
 
     fn default_level_until_pdi(types: &[BidiClass]) -> u8 {
