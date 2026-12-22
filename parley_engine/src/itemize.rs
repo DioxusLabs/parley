@@ -93,12 +93,13 @@ impl Analysis {
             "Shaping boundaries must be strictly ascending and on character boundaries of the text"
         );
 
-        let first_real_script = self
-            .char_info()
-            .iter()
-            .map(|x| x.script)
-            .find(|&script| real_script(script))
-            .unwrap_or(IcuScript::Latin);
+        let leading_script = self.leading_script.unwrap_or_else(|| {
+            self.char_info()
+                .iter()
+                .map(|x| x.script)
+                .find(|&script| real_script(script))
+                .unwrap_or(IcuScript::Latin)
+        });
 
         Itemizer {
             char_indices: text.char_indices(),
@@ -108,7 +109,7 @@ impl Analysis {
             shaping_boundaries,
 
             current_char_offset: 0,
-            current_script: first_real_script,
+            current_script: leading_script,
         }
     }
 }
@@ -195,13 +196,13 @@ impl Itemizer<'_> {
     }
 }
 
-fn real_script(script: IcuScript) -> bool {
+pub(crate) fn real_script(script: IcuScript) -> bool {
     script != IcuScript::Common && script != IcuScript::Unknown && script != IcuScript::Inherited
 }
 
 /// Convert an ICU script into a [`Script`].
 #[inline]
-fn icu_script_to_parlance_script(script: IcuScript) -> Script {
+pub(crate) fn icu_script_to_parlance_script(script: IcuScript) -> Script {
     static SHORT_NAMES: icu_properties::PropertyNamesShortBorrowed<'static, IcuScript> =
         icu_properties::PropertyNamesShort::new();
 

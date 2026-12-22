@@ -11,7 +11,7 @@ use super::layout::Layout;
 
 use alloc::string::String;
 use core::ops::RangeBounds;
-use parlance::BaseDirection;
+use parlance::{BaseDirection, Script};
 use parley_engine::break_overrides::LineBreakOverrideFn;
 use parley_engine::{AnalysisDataSources, DictionaryProvider, InlineObject};
 
@@ -24,6 +24,8 @@ pub(crate) struct BuilderOptions<'a> {
     scale: f32,
     quantize: bool,
     base_direction: BaseDirection,
+    /// See [`parley_engine::Analysis::set_leading_script`].
+    pub(crate) leading_script: Option<Script>,
     line_break_override: Option<&'a LineBreakOverrideFn>,
     dictionary_provider: Option<&'a dyn DictionaryProvider>,
 }
@@ -34,6 +36,7 @@ impl BuilderOptions<'_> {
             scale,
             quantize,
             base_direction: BaseDirection::Auto,
+            leading_script: None,
             line_break_override: None,
             dictionary_provider: None,
         }
@@ -642,6 +645,9 @@ fn build_into_layout<B: Brush>(
         options.line_break_override,
         &data_sources,
     );
+    if let Some(script) = options.leading_script {
+        lcx.analysis.set_leading_script(script);
+    }
 
     layout.data.clear();
     layout.data.scale = options.scale;

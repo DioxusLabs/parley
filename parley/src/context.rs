@@ -104,13 +104,26 @@ impl<B: Brush> LayoutContext<B> {
         scale: f32,
         quantize: bool,
     ) -> RangedBuilder<'a, B> {
+        fcx.source_cache.prune(128, false);
+        self.ranged_builder_without_prune(fcx, text, scale, quantize)
+    }
+
+    /// Like [`Self::ranged_builder`], but without evicting fonts from the source cache.
+    ///
+    /// Eviction is based on how many layouts were built since the font was last used. When building
+    /// many layouts at once, evict fonts just once, as they may otherwise be reloaded repeatedly.
+    pub(crate) fn ranged_builder_without_prune<'a>(
+        &'a mut self,
+        fcx: &'a mut FontContext,
+        text: &'a str,
+        scale: f32,
+        quantize: bool,
+    ) -> RangedBuilder<'a, B> {
         self.begin();
 
         let resolved_root_style = self.resolve_style_set(fcx, scale, &TextStyle::default());
         self.ranged_style_builder
             .begin(resolved_root_style, text.len());
-
-        fcx.source_cache.prune(128, false);
 
         RangedBuilder {
             options: BuilderOptions::new(scale, quantize),

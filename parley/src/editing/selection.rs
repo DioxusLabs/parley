@@ -3,7 +3,7 @@
 
 use crate::BoundingBox;
 use crate::editing::Cursor;
-use crate::layout::{Affinity, BreakReason, Cluster, Layout};
+use crate::layout::{Affinity, BreakReason, LayoutRef};
 use crate::style::Brush;
 
 use alloc::vec::Vec;
@@ -39,18 +39,33 @@ impl Selection {
 
     /// Creates a new collapsed selection from the given byte index and
     /// affinity.
-    pub fn from_byte_index<B: Brush>(layout: &Layout<B>, index: usize, affinity: Affinity) -> Self {
+    pub fn from_byte_index<'a, B: Brush + 'a>(
+        layout: impl Into<LayoutRef<'a, B>>,
+        index: usize,
+        affinity: Affinity,
+    ) -> Self {
+        let layout = layout.into();
         Cursor::from_byte_index(layout, index, affinity).into()
     }
 
     /// Creates a new collapsed selection from the given point.
-    pub fn from_point<B: Brush>(layout: &Layout<B>, x: f32, y: f32) -> Self {
+    pub fn from_point<'a, B: Brush + 'a>(
+        layout: impl Into<LayoutRef<'a, B>>,
+        x: f32,
+        y: f32,
+    ) -> Self {
+        let layout = layout.into();
         Cursor::from_point(layout, x, y).into()
     }
 
     /// Creates a new selection bounding the word at the given coordinates.
-    pub fn word_from_point<B: Brush>(layout: &Layout<B>, x: f32, y: f32) -> Self {
-        if let Some((mut cluster, _)) = Cluster::from_point(layout, x, y) {
+    pub fn word_from_point<'a, B: Brush + 'a>(
+        layout: impl Into<LayoutRef<'a, B>>,
+        x: f32,
+        y: f32,
+    ) -> Self {
+        let layout = layout.into();
+        if let Some((mut cluster, _)) = layout.cluster_for_point(x, y) {
             if !cluster.is_word_boundary()
                 && let Some(prev) = cluster.previous_logical_word()
             {
@@ -69,12 +84,17 @@ impl Selection {
                 h_pos: None,
             }
         } else {
-            Cursor::from_byte_index(layout, layout.data.text.len(), Affinity::Upstream).into()
+            Cursor::from_byte_index(layout, layout.text_len(), Affinity::Upstream).into()
         }
     }
 
     /// Creates a new selection bounding the line at the given coordinates.
-    pub fn line_from_point<B: Brush>(layout: &Layout<B>, x: f32, y: f32) -> Self {
+    pub fn line_from_point<'a, B: Brush + 'a>(
+        layout: impl Into<LayoutRef<'a, B>>,
+        x: f32,
+        y: f32,
+    ) -> Self {
+        let layout = layout.into();
         let Self { anchor, focus, .. } = Self::from_point(layout, x, y)
             .line_start(layout, false)
             .line_end(layout, true);
@@ -89,7 +109,12 @@ impl Selection {
     /// Creates a new selection bounding the "logical" line at the given coordinates.
     ///
     /// That is, the line as defined by line break characters, rather than due to soft-wrapping.
-    pub fn hard_line_from_point<B: Brush>(layout: &Layout<B>, x: f32, y: f32) -> Self {
+    pub fn hard_line_from_point<'a, B: Brush + 'a>(
+        layout: impl Into<LayoutRef<'a, B>>,
+        x: f32,
+        y: f32,
+    ) -> Self {
+        let layout = layout.into();
         let Self { anchor, focus, .. } = Self::from_point(layout, x, y)
             .hard_line_start(layout, false)
             .hard_line_end(layout, true);
@@ -134,7 +159,8 @@ impl Selection {
     /// Returns a new selection that is guaranteed to be within the bounds of
     /// the given layout.
     #[must_use]
-    pub fn refresh<B: Brush>(&self, layout: &Layout<B>) -> Self {
+    pub fn refresh<'a, B: Brush + 'a>(&self, layout: impl Into<LayoutRef<'a, B>>) -> Self {
+        let layout = layout.into();
         let anchor = self.anchor.refresh(layout);
         let focus = self.focus.refresh(layout);
         let anchor_base = match self.anchor_base {
@@ -168,7 +194,12 @@ impl Selection {
     /// If `extend` is `true` then the current anchor will be retained,
     /// otherwise the new selection will be collapsed.
     #[must_use]
-    pub fn next_visual<B: Brush>(&self, layout: &Layout<B>, extend: bool) -> Self {
+    pub fn next_visual<'a, B: Brush + 'a>(
+        &self,
+        layout: impl Into<LayoutRef<'a, B>>,
+        extend: bool,
+    ) -> Self {
+        let layout = layout.into();
         if !self.is_collapsed() && !extend {
             let anchor_geom = self.anchor.geometry(layout, 0.0);
             let focus_geom = self.focus.geometry(layout, 0.0);
@@ -189,7 +220,12 @@ impl Selection {
     /// If `extend` is `true` then the current anchor will be retained,
     /// otherwise the new selection will be collapsed.
     #[must_use]
-    pub fn previous_visual<B: Brush>(&self, layout: &Layout<B>, extend: bool) -> Self {
+    pub fn previous_visual<'a, B: Brush + 'a>(
+        &self,
+        layout: impl Into<LayoutRef<'a, B>>,
+        extend: bool,
+    ) -> Self {
+        let layout = layout.into();
         if !self.is_collapsed() && !extend {
             let anchor_geom = self.anchor.geometry(layout, 0.0);
             let focus_geom = self.focus.geometry(layout, 0.0);
@@ -210,7 +246,12 @@ impl Selection {
     /// If `extend` is `true` then the current anchor will be retained,
     /// otherwise the new selection will be collapsed.
     #[must_use]
-    pub fn next_visual_word<B: Brush>(&self, layout: &Layout<B>, extend: bool) -> Self {
+    pub fn next_visual_word<'a, B: Brush + 'a>(
+        &self,
+        layout: impl Into<LayoutRef<'a, B>>,
+        extend: bool,
+    ) -> Self {
+        let layout = layout.into();
         self.maybe_extend(self.focus.next_visual_word(layout), extend)
     }
 
@@ -220,7 +261,12 @@ impl Selection {
     /// If `extend` is `true` then the current anchor will be retained,
     /// otherwise the new selection will be collapsed.
     #[must_use]
-    pub fn previous_visual_word<B: Brush>(&self, layout: &Layout<B>, extend: bool) -> Self {
+    pub fn previous_visual_word<'a, B: Brush + 'a>(
+        &self,
+        layout: impl Into<LayoutRef<'a, B>>,
+        extend: bool,
+    ) -> Self {
+        let layout = layout.into();
         self.maybe_extend(self.focus.previous_visual_word(layout), extend)
     }
 
@@ -230,7 +276,12 @@ impl Selection {
     /// If `extend` is `true` then the current anchor will be retained,
     /// otherwise the new selection will be collapsed.
     #[must_use]
-    pub fn next_line<B: Brush>(&self, layout: &Layout<B>, extend: bool) -> Self {
+    pub fn next_line<'a, B: Brush + 'a>(
+        &self,
+        layout: impl Into<LayoutRef<'a, B>>,
+        extend: bool,
+    ) -> Self {
+        let layout = layout.into();
         self.move_lines(layout, 1, extend)
     }
 
@@ -240,7 +291,12 @@ impl Selection {
     /// If `extend` is `true` then the current anchor will be retained,
     /// otherwise the new selection will be collapsed.
     #[must_use]
-    pub fn previous_line<B: Brush>(&self, layout: &Layout<B>, extend: bool) -> Self {
+    pub fn previous_line<'a, B: Brush + 'a>(
+        &self,
+        layout: impl Into<LayoutRef<'a, B>>,
+        extend: bool,
+    ) -> Self {
+        let layout = layout.into();
         self.move_lines(layout, -1, extend)
     }
 
@@ -254,11 +310,17 @@ impl Selection {
     /// If `extend` is `true` then the current anchor will be retained,
     /// otherwise the new selection will be collapsed.
     #[must_use]
-    pub fn move_lines<B: Brush>(&self, layout: &Layout<B>, delta: isize, extend: bool) -> Self {
+    pub fn move_lines<'a, B: Brush + 'a>(
+        &self,
+        layout: impl Into<LayoutRef<'a, B>>,
+        delta: isize,
+        extend: bool,
+    ) -> Self {
+        let layout = layout.into();
         if delta == 0 {
             return *self;
         }
-        let line_limit = layout.len().saturating_sub(1);
+        let line_limit = layout.line_count().saturating_sub(1);
         let geometry = self.focus.geometry(layout, 0.0);
         let line_index = layout
             // TODO: we're determining the line for the cursor through its rendered position. In
@@ -280,8 +342,13 @@ impl Selection {
     }
 
     #[must_use]
-    fn move_to_line<B: Brush>(&self, layout: &Layout<B>, line_index: usize, extend: bool) -> Self {
-        let Some(line) = layout.get(line_index) else {
+    fn move_to_line<B: Brush>(
+        &self,
+        layout: LayoutRef<'_, B>,
+        line_index: usize,
+        extend: bool,
+    ) -> Self {
+        let Some(line) = layout.line(line_index) else {
             return *self;
         };
         let h_pos = self
@@ -314,7 +381,12 @@ impl Selection {
     /// If `extend` is `true` then the current anchor will be retained,
     /// otherwise the new selection will be collapsed.
     #[must_use]
-    pub fn line_start<B: Brush>(&self, layout: &Layout<B>, extend: bool) -> Self {
+    pub fn line_start<'a, B: Brush + 'a>(
+        &self,
+        layout: impl Into<LayoutRef<'a, B>>,
+        extend: bool,
+    ) -> Self {
+        let layout = layout.into();
         if let Some((_, line)) = self.focus.line(layout) {
             self.maybe_extend(
                 Cursor::from_byte_index(layout, line.text_range().start, Affinity::Downstream),
@@ -330,7 +402,12 @@ impl Selection {
     /// If `extend` is `true` then the current anchor will be retained,
     /// otherwise the new selection will be collapsed.
     #[must_use]
-    pub fn hard_line_start<B: Brush>(&self, layout: &Layout<B>, extend: bool) -> Self {
+    pub fn hard_line_start<'a, B: Brush + 'a>(
+        &self,
+        layout: impl Into<LayoutRef<'a, B>>,
+        extend: bool,
+    ) -> Self {
+        let layout = layout.into();
         if let Some((mut hard_line_start_index, line)) = self.focus.line(layout) {
             let mut result_byte_index = line.text_range().start;
             loop {
@@ -338,11 +415,11 @@ impl Selection {
                     break;
                 }
                 let prev_index = hard_line_start_index - 1;
-                let Some(line) = layout.get(prev_index) else {
+                let Some(line) = layout.line(prev_index) else {
                     unreachable!(
                         "{hard_line_start_index} is a valid line in the layout, but {prev_index} isn't, despite the latter being smaller.\n\
                         The layout has {} lines.",
-                        layout.len()
+                        layout.line_count()
                     );
                 };
                 if matches!(line.break_reason(), BreakReason::Explicit) {
@@ -367,11 +444,17 @@ impl Selection {
     /// If `extend` is `true` then the current anchor will be retained,
     /// otherwise the new selection will be collapsed.
     #[must_use]
-    pub fn line_end<B: Brush>(&self, layout: &Layout<B>, extend: bool) -> Self {
+    pub fn line_end<'a, B: Brush + 'a>(
+        &self,
+        layout: impl Into<LayoutRef<'a, B>>,
+        extend: bool,
+    ) -> Self {
+        let layout = layout.into();
         if let Some((_, line)) = self.focus.line(layout) {
             let (index, affinity) = (line.break_reason() == BreakReason::Explicit)
                 .then(|| {
-                    Cluster::from_byte_index(layout, line.text_range().end - 1)
+                    layout
+                        .cluster_for_byte_index(line.text_range().end - 1)
                         .map(|cluster| (cluster.text_range().start, Affinity::Downstream))
                 })
                 .flatten()
@@ -387,7 +470,12 @@ impl Selection {
     /// If `extend` is `true` then the current anchor will be retained,
     /// otherwise the new selection will be collapsed.
     #[must_use]
-    pub fn hard_line_end<B: Brush>(&self, layout: &Layout<B>, extend: bool) -> Self {
+    pub fn hard_line_end<'a, B: Brush + 'a>(
+        &self,
+        layout: impl Into<LayoutRef<'a, B>>,
+        extend: bool,
+    ) -> Self {
+        let layout = layout.into();
         if let Some((mut hard_line_end_index, line)) = self.focus.line(layout) {
             let mut result_byte_index = line.text_range().end;
             // If we're already on the last line of the hard line, use that.
@@ -395,7 +483,7 @@ impl Selection {
                 // Otherwise, check if any of the following lines are the last line of the hard line.
                 loop {
                     let next_index = hard_line_end_index + 1;
-                    if let Some(line) = layout.get(next_index) {
+                    if let Some(line) = layout.line(next_index) {
                         result_byte_index = line.text_range().end;
                         hard_line_end_index = next_index;
                         if matches!(line.break_reason(), BreakReason::Explicit) {
@@ -427,7 +515,13 @@ impl Selection {
     /// If the initial selection was created from a word or line, then the new
     /// selection will be extended at the same granularity.
     #[must_use]
-    pub fn extend_to_point<B: Brush>(&self, layout: &Layout<B>, x: f32, y: f32) -> Self {
+    pub fn extend_to_point<'a, B: Brush + 'a>(
+        &self,
+        layout: impl Into<LayoutRef<'a, B>>,
+        x: f32,
+        y: f32,
+    ) -> Self {
+        let layout = layout.into();
         match self.anchor_base {
             AnchorBase::Cluster => Self::new(self.anchor, Cursor::from_point(layout, x, y)),
             AnchorBase::Word(start, end) => {
@@ -455,7 +549,13 @@ impl Selection {
 
     /// Returns a new selection with the focus extended to the given point.
     #[must_use]
-    pub fn shift_click_extension<B: Brush>(&self, layout: &Layout<B>, x: f32, y: f32) -> Self {
+    pub fn shift_click_extension<'a, B: Brush + 'a>(
+        &self,
+        layout: impl Into<LayoutRef<'a, B>>,
+        x: f32,
+        y: f32,
+    ) -> Self {
+        let layout = layout.into();
         let target = Cursor::from_point(layout, x, y);
         match self.anchor_base {
             AnchorBase::Cluster => Self::new(self.anchor, target),
@@ -488,7 +588,11 @@ impl Selection {
     /// lines to which they belong.
     ///
     /// This is a convenience method built on [`geometry_with`](Self::geometry_with).
-    pub fn geometry<B: Brush>(&self, layout: &Layout<B>) -> Vec<(BoundingBox, usize)> {
+    pub fn geometry<'a, B: Brush + 'a>(
+        &self,
+        layout: impl Into<LayoutRef<'a, B>>,
+    ) -> Vec<(BoundingBox, usize)> {
+        let layout = layout.into();
         let mut rects = Vec::new();
         self.geometry_with(layout, |rect, line_idx| rects.push((rect, line_idx)));
         rects
@@ -500,11 +604,12 @@ impl Selection {
     ///
     /// This avoids allocation if the intent is to render the rectangles
     /// immediately.
-    pub fn geometry_with<B: Brush>(
+    pub fn geometry_with<'a, B: Brush + 'a>(
         &self,
-        layout: &Layout<B>,
+        layout: impl Into<LayoutRef<'a, B>>,
         mut f: impl FnMut(BoundingBox, usize),
     ) {
+        let layout = layout.into();
         const NEWLINE_WHITESPACE_WIDTH_RATIO: f64 = 0.25;
         if self.is_collapsed() {
             return;
@@ -519,9 +624,9 @@ impl Selection {
         let line_end_ix = end
             .line(layout)
             .map(|(ix, _)| ix)
-            .unwrap_or(layout.len() + 1);
+            .unwrap_or(layout.line_count() + 1);
         for line_ix in line_start_ix..=line_end_ix {
-            let Some(line) = layout.get(line_ix) else {
+            let Some(line) = layout.line(line_ix) else {
                 continue;
             };
             let metrics = line.metrics();
@@ -541,7 +646,7 @@ impl Selection {
                     .text_range()
                     .end
                     .checked_sub(1)
-                    .and_then(|index| Cluster::from_byte_index(layout, index))
+                    .and_then(|index| layout.cluster_for_byte_index(index))
                 {
                     Some(newline_cluster) => {
                         debug_assert!(
@@ -564,22 +669,20 @@ impl Selection {
                 let mut start_x = metrics.offset as f64 + metrics.inline_min_coord as f64;
                 let mut cur_x = start_x;
                 let mut cluster_count = 0;
-                for run in line.runs() {
-                    for cluster in run.visual_clusters() {
-                        let advance = cluster.advance() as f64;
-                        if text_range.contains(&cluster.text_range().start) {
-                            cluster_count += 1;
-                            cur_x += advance;
-                        } else {
-                            if cur_x != start_x {
-                                f(
-                                    BoundingBox::new(start_x, line_min, cur_x, line_max),
-                                    line_ix,
-                                );
-                            }
-                            cur_x += advance;
-                            start_x = cur_x;
+                for cluster in line.visual_clusters() {
+                    let advance = cluster.advance() as f64;
+                    if text_range.contains(&cluster.text_range().start) {
+                        cluster_count += 1;
+                        cur_x += advance;
+                    } else {
+                        if cur_x != start_x {
+                            f(
+                                BoundingBox::new(start_x, line_min, cur_x, line_max),
+                                line_ix,
+                            );
                         }
+                        cur_x += advance;
+                        start_x = cur_x;
                     }
                 }
                 let mut end_x = cur_x;

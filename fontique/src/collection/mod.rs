@@ -23,12 +23,13 @@ use super::{
 };
 use crate::{AtomicCounter, CounterInt};
 use alloc::{string::String, sync::Arc, vec, vec::Vec};
+use core::sync::atomic::Ordering;
 use hashbrown::{HashMap, HashSet};
 use read_fonts::types::NameId;
 #[cfg(feature = "std")]
 use std::path::Path;
 #[cfg(feature = "std")]
-use std::sync::{Mutex, atomic::Ordering};
+use std::sync::Mutex;
 
 type FamilyMap = HashMap<FamilyId, Option<FamilyInfo>>;
 
@@ -71,6 +72,16 @@ pub struct Collection {
 }
 
 impl Collection {
+    /// Returns a value that changes whenever fonts, generic families or fallbacks are added to or
+    /// removed from this collection.
+    ///
+    /// Two collections only have the same revision if one is an unmodified clone of the other, or
+    /// if they're [shared](CollectionOptions::shared). Use this to find out whether text shaped
+    /// earlier may now get different fonts.
+    pub fn revision(&self) -> u64 {
+        self.inner.revision()
+    }
+
     /// Creates a new collection with the given options.
     ///
     /// If `fontique` was compiled with the `"system"` feature and
@@ -315,6 +326,12 @@ impl Default for Collection {
     }
 }
 
+/// Returns a value unique within this process for [`Collection::revision`].
+fn next_revision() -> CounterInt {
+    static REVISION: AtomicCounter = AtomicCounter::new(1);
+    REVISION.fetch_add(1, Ordering::Relaxed)
+}
+
 /// Collection of fonts.
 #[derive(Clone)]
 struct Inner {
@@ -324,6 +341,8 @@ struct Inner {
     shared: Option<Arc<Shared>>,
     #[allow(unused)]
     shared_version: CounterInt,
+    /// See [`Collection::revision`]. Shared collections use [`Shared::version`] instead.
+    revision: CounterInt,
     fallback_cache: FallbackCache,
 }
 
@@ -331,12 +350,20 @@ impl Inner {
     /// Creates a new collection with the given options.
     fn new(options: CollectionOptions) -> Self {
         let system = options.system_fonts.then(System::new);
-        let shared = options.shared.then(|| Arc::new(Shared::default()));
+        let revision = next_revision();
+        let shared = options.shared.then(|| {
+            Arc::new(Shared {
+                #[cfg(feature = "std")]
+                data: Mutex::default(),
+                version: AtomicCounter::new(revision),
+            })
+        });
         Self {
             system,
             data: CommonData::default(),
             shared,
-            shared_version: 0,
+            shared_version: revision,
+            revision,
             fallback_cache: FallbackCache::default(),
         }
     }
@@ -346,13 +373,24 @@ impl Inner {
         if self.shared.is_none() {
             self.shared = Some(Arc::new(Shared {
                 data: Mutex::new(self.data.clone()),
-                version: AtomicCounter::new(self.shared_version),
+                version: AtomicCounter::new(self.revision),
             }));
+            self.shared_version = self.revision;
         }
+    }
+
+    fn revision(&self) -> u64 {
+        let revision = match &self.shared {
+            Some(shared) => shared.version.load(Ordering::Acquire),
+            None => self.revision,
+        };
+        #[allow(clippy::useless_conversion, reason = "Not useless on 32-bit platforms")]
+        revision.into()
     }
 
     /// Load system fonts. If system fonts are already loaded then they will be reloaded.
     fn load_system_fonts(&mut self) {
+        self.revision = next_revision();
         self.system = Some(System::new());
     }
 
@@ -463,6 +501,7 @@ impl Inner {
         generic: GenericFamily,
         families: impl Iterator<Item = FamilyId>,
     ) {
+        self.revision = next_revision();
         self.sync_shared();
         #[cfg(feature = "std")]
         if let Some(shared) = &self.shared {
@@ -486,6 +525,7 @@ impl Inner {
         generic: GenericFamily,
         families: impl Iterator<Item = FamilyId>,
     ) {
+        self.revision = next_revision();
         self.sync_shared();
         #[cfg(feature = "std")]
         if let Some(shared) = &self.shared {
@@ -540,6 +580,7 @@ impl Inner {
         key: impl Into<FallbackKey>,
         families: impl Iterator<Item = FamilyId>,
     ) -> bool {
+        self.revision = next_revision();
         self.sync_shared();
         self.fallback_cache.reset();
         #[cfg(feature = "std")]
@@ -560,6 +601,7 @@ impl Inner {
         key: impl Into<FallbackKey>,
         families: impl Iterator<Item = FamilyId>,
     ) -> bool {
+        self.revision = next_revision();
         self.sync_shared();
         self.fallback_cache.reset();
         #[cfg(feature = "std")]
@@ -577,6 +619,7 @@ impl Inner {
     /// Loads all fonts that exist in the specified directory(s)
     #[cfg(feature = "std")]
     fn load_fonts_from_paths(&mut self, paths: impl IntoIterator<Item = impl AsRef<Path>>) {
+        self.revision = next_revision();
         #[cfg(feature = "std")]
         if let Some(shared) = &self.shared {
             shared.data.lock().unwrap().load_fonts_from_paths(paths);
@@ -589,6 +632,7 @@ impl Inner {
     }
 
     fn register_font_info(&mut self, family_name: &str, font: FontInfo) -> Option<FamilyId> {
+        self.revision = next_revision();
         #[cfg(feature = "std")]
         if let Some(shared) = &self.shared {
             let result = shared
@@ -614,6 +658,7 @@ impl Inner {
         data: Blob<u8>,
         info_override: Option<FontInfoOverride<'_>>,
     ) -> Vec<(FamilyId, Vec<FontInfo>)> {
+        self.revision = next_revision();
         #[cfg(feature = "std")]
         if let Some(shared) = &self.shared {
             let result = shared
@@ -635,6 +680,7 @@ impl Inner {
         family_name: &str,
         info: FontInfoOverride<'_>,
     ) -> (FamilyId, FontId) {
+        self.revision = next_revision();
         #[cfg(feature = "std")]
         if let Some(shared) = &self.shared {
             let result = shared
@@ -652,6 +698,7 @@ impl Inner {
     }
 
     fn supply_deferred_font(&mut self, id: FontId, data: Blob<u8>, index: u32) -> bool {
+        self.revision = next_revision();
         #[cfg(feature = "std")]
         if let Some(shared) = &self.shared {
             let result = shared
@@ -672,6 +719,7 @@ impl Inner {
     ///
     /// Returns `true` if the font was removed, `false` otherwise. System fonts can't be removed.
     fn unregister_font(&mut self, id: FontId) -> bool {
+        self.revision = next_revision();
         #[cfg(feature = "std")]
         if let Some(shared) = &self.shared {
             let result = shared.data.lock().unwrap().unregister_font(id);
@@ -688,6 +736,7 @@ impl Inner {
     /// [`Self::register_fonts`], and unsets all previously-set generic families
     /// and fallbacks. This will not remove any system fonts.
     fn clear(&mut self) {
+        self.revision = next_revision();
         #[cfg(feature = "std")]
         if let Some(shared) = &self.shared {
             shared.data.lock().unwrap().clear();
@@ -1009,7 +1058,7 @@ struct Shared {
 impl Shared {
     #[cfg(feature = "std")]
     fn bump_version(&self) {
-        self.version.fetch_add(1, Ordering::Release);
+        self.version.store(next_revision(), Ordering::Release);
     }
 }
 
